@@ -20,6 +20,8 @@ export const COMMON_LABELS = {
   cropOf: (name: string) => `Crop ${name}`, // ${name} 크롭
   selectReference: "Select reference", // 레퍼런스 선택
   selectReferenceOf: (name: string) => `Select reference for ${name}`, // ${name} 레퍼런스 선택
+  removeReference: "Remove reference",
+  removeReferenceOf: (name: string) => `Remove reference ${name}`,
   aiGenerated: "AI generated", // AI 생성
   generating: "Generating", // 생성 중
   retry: "Retry", // 재시도

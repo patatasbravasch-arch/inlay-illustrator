@@ -265,6 +265,10 @@ export interface ComfyImageOptions {
   sceneLayout?: import("../../shared/scene-layout.js").SceneLayout;
   /** img2img / reference source through `resolvedSourceImages` (+ denoise) when the workflow maps `init_image`. */
   sourceImage?: ImageBytes;
+  /** Every reference of the scene (outfit + character); used by Gemini connections, ignored by ComfyUI. */
+  sourceImages?: ImageBytes[];
+  /** One reference per character of the scene, in character order, labelled "man" / "woman" / "person" (NanoGPT edit models). */
+  castImages?: Array<ImageBytes & { label: string; identityOnly?: boolean }>;
   denoise?: number;
   workflowId?: string;
 }

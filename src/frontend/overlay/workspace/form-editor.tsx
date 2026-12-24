@@ -257,12 +257,14 @@ export function NegativeEditor({ value, onChange, label }: { value: string; onCh
  * Reference card (`vpe`)
  * ---------------------------------------------------------------------------------------------- */
 
-export function ReferenceCard({ asset, fallbackUrl, selectLabel, onSelect, onCrop, onZoom, badge = COMMON_LABELS.reference, className, metadataBadge }: {
+export function ReferenceCard({ asset, fallbackUrl, selectLabel, onSelect, onCrop, onClear, onZoom, badge = COMMON_LABELS.reference, className, metadataBadge }: {
   asset: AssetRef | null;
   fallbackUrl?: string | null;
   selectLabel: string;
   onSelect?: () => void;
   onCrop?: () => void;
+  /** Unsets this reference (the image itself stays in Lumiverse). */
+  onClear?: () => void;
   onZoom?: (url: string | null) => void;
   badge?: string;
   className?: string;
@@ -282,6 +284,13 @@ export function ReferenceCard({ asset, fallbackUrl, selectLabel, onSelect, onCro
         <IconButton size="icon" label={COMMON_LABELS.cropOf(name)} title={COMMON_LABELS.crop} onClick={onCrop}
           className={cn("absolute top-1 right-1 size-7 bg-background/70 text-foreground hover:bg-background/90", hasCrop && "opacity-0 group-hover/ref:opacity-100 focus-visible:opacity-100")}>
           <CropIcon />
+        </IconButton>
+      ) : null}
+      {asset && onClear ? (
+        <IconButton size="icon" label={COMMON_LABELS.removeReferenceOf(name)} title={COMMON_LABELS.removeReference} onClick={onClear}
+          style={onCrop ? { right: "2.25rem" } : undefined}
+          className="absolute top-1 right-1 size-7 bg-background/70 text-foreground opacity-0 group-hover/ref:opacity-100 focus-visible:opacity-100 hover:bg-background/90 mobile:opacity-100">
+          <XIcon />
         </IconButton>
       ) : null}
       {shown && onZoom ? (

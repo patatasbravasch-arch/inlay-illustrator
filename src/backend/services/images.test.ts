@@ -389,8 +389,10 @@ describe("image service", () => {
     await images.generate({ purpose: "outfit", prompt: "p", negativePrompt: "n", width: 832, height: 1216, seed: "9", comfy: { sourceImage: { data: "QQ==", mimeType: "image/png" }, denoise: 0.45 } });
     expect(fake.imageGenCalls[0]!.input.parameters).toMatchObject({ workflow_id: "wf-img2img", width: 832, height: 1216, seed: 9, negativePrompt: "n", resolvedSourceImages: [{ data: "QQ==", mimeType: "image/png" }], denoise: 0.45, comfyui_field_values: { denoise: 0.45 } });
     const s2 = setup({ image: { connectionId: "comfy" } });
-    await expect(s2.images.generate({ purpose: "outfit", prompt: "p", negativePrompt: "", width: 512, height: 512, comfy: { sourceImage: { data: "QQ==", mimeType: "image/png" } } })).rejects.toMatchObject({ error: { code: "unsupported" } });
-    expect(s2.fake.imageGenCalls).toHaveLength(0);
+    // The active workflow has no init_image mapping: the saved reference workflow takes the image.
+    await s2.images.generate({ purpose: "outfit", prompt: "p, white background, simple background", negativePrompt: "", width: 512, height: 512, comfy: { sourceImage: { data: "QQ==", mimeType: "image/png" } } });
+    expect(s2.fake.imageGenCalls).toHaveLength(1);
+    expect(s2.fake.imageGenCalls[0]!.input.parameters).toMatchObject({ workflow_id: "wf-img2img", resolvedSourceImages: [{ data: "QQ==", mimeType: "image/png" }] });
     // The port's former "generic" providers were removed: a connection of another provider is refused clearly.
     const s3 = setup({ image: { connectionId: "oa" } });
     await expect(s3.images.generate({ purpose: "test", prompt: "p", negativePrompt: "n", width: 1024, height: 1024 })).rejects.toMatchObject({ error: { code: "unsupported", detailCode: "IMAGE_PROVIDER_UNSUPPORTED" } });

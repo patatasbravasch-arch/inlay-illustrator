@@ -33,6 +33,8 @@ import { applyNovelAIDirectorReferences } from "../../engine/core/asset-maid-cor
 import { formatAnimaFlatPrompt } from "../../engine/compose/provider-prompt.js";
 import {
   generationProviderFromLumiverse,
+  isGeminiLumiverseProvider,
+  isNanoGPTLumiverseProvider,
   isNovelAIMedium,
   novelAISamplingOptions,
   isNovelAIV5Model,
@@ -138,6 +140,42 @@ export function readComfyConfig(metadata: unknown, workflowId?: unknown): ComfyW
   return config;
 }
 
+/** Id of a saved workflow of the connection that maps `init_image` (a reference-image workflow), if any. */
+export function comfyReferenceWorkflowId(metadata: unknown): string {
+  const library = asArray<{ id?: unknown; config?: unknown }>(asRecord(metadata).comfyui_workflows);
+  for (const entry of library) {
+    const id = str(entry?.id);
+    if (id && readComfyConfig(metadata, id)?.field_mappings?.some((m) => m.mappedAs === "init_image")) return id;
+  }
+  return "";
+}
+
+/** The laptop's ComfyUI is off or not started (Tailscale answers 502, or the connection is refused / times out). */
+export function isComfyUnreachable(error: unknown): boolean {
+  const text = error instanceof Error ? `${error.message} ${String((error as { cause?: unknown }).cause ?? "")}` : String(error);
+  return /\b50[234]\b|bad gateway|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|fetch failed|unable to connect|connection ?refused|failed to fetch|socket|timed out/iu.test(text);
+}
+
+/** Most character references sent as one side-by-side sheet to a ComfyUI IP-Adapter workflow. */
+export const COMFY_MAX_CAST_REFERENCES = 3;
+
+/**
+ * The saved workflow that takes `count` references as base64 (custom mappings on `base64_data`, stitched side by side
+ * into one IP-Adapter sheet), and its slots in order; null when the connection has none for that count.
+ */
+export function comfyCastWorkflow(metadata: unknown, count: number): { id: string; slots: string[] } | null {
+  const library = asArray<{ id?: unknown }>(asRecord(metadata).comfyui_workflows);
+  for (const entry of library) {
+    const id = str(entry?.id);
+    const slots = (readComfyConfig(metadata, id)?.field_mappings ?? [])
+      .filter((m) => m.mappedAs === "custom" && (m as { fieldName?: string }).fieldName === "base64_data")
+      .map((m) => `${(m as { nodeId?: string }).nodeId}:base64_data`)
+      .sort((x, y) => Number.parseInt(x, 10) - Number.parseInt(y, 10));
+    if (id && slots.length === count) return { id, slots };
+  }
+  return null;
+}
+
 export function comfyWorkflowMaps(metadata: unknown, workflowId: unknown, field: string): boolean {
   return readComfyConfig(metadata, workflowId)?.field_mappings?.some((m) => m.mappedAs === field) === true;
 }
@@ -202,6 +240,8 @@ export interface BuiltImageRequest {
   /** Scene text when the workflow already supplies the same style prefix. */
   scenePrompt?: string;
   parameters: Record<string, unknown>;
+  /** ComfyUI: parameters to retry with, without the reference, if the reference workflow fails. */
+  fallbackParameters?: Record<string, unknown>;
   seed: number | null;
   width: number;
   height: number;
@@ -367,6 +407,8 @@ export function buildComfyParameters(
   const parameters: Record<string, unknown> = { ...config.image.parameters, width, height, seed, negativePrompt: String(request.negativePrompt ?? "") };
   delete parameters.rawRequestOverride;
   if (workflowId) parameters.workflow_id = workflowId;
+  // Before the scene layout is mapped: a switch to one of our reference workflows starts from these (other nodes there).
+  const plainParameters = { ...parameters };
   const workflow = readComfyConfig(connectionMetadata, workflowId);
   const snap = snapProfileSize(workflow, profile);
   const scene: { scenePrompt?: string; sceneLayout?: SceneLayout } = {};
@@ -469,10 +511,41 @@ export function buildComfyParameters(
     if (!config.runtime.comfyuiCharacterReferenceEnabled)
       return { ...scene, parameters, seed, width, height, notes: [] };
   }
+  // Several characters with references (Lunch, 2026-12-15): one side-by-side sheet to the IP-Adapter, as in the test
+  // that kept Davey and Laiyah apart. The plain workflow stays the fallback.
+  const seenCast = new Set<string>();
+  const cast = (request.comfy?.castImages ?? [])
+    .map((c) => c.data.replace(/^data:[^;,]+;base64,/, ""))
+    .filter((d) => d && !seenCast.has(d) && (seenCast.add(d), true))
+    .slice(0, COMFY_MAX_CAST_REFERENCES);
+  const castWorkflow = !snap && cast.length >= 2 ? comfyCastWorkflow(connectionMetadata, cast.length) : null;
+  if (castWorkflow) {
+    const fallbackParameters = { ...parameters };
+    const custom = { ...asRecord(plainParameters.comfyui_custom_fields) };
+    castWorkflow.slots.forEach((slot, i) => (custom[slot] = cast[i]));
+    return {
+      parameters: { ...plainParameters, workflow_id: castWorkflow.id, comfyui_custom_fields: custom },
+      fallbackParameters,
+      seed, width, height,
+      notes: [`ComfyUI: ${cast.length} character references sent as one sheet through workflow ${castWorkflow.id}.`],
+    };
+  }
   const source = request.comfy?.sourceImage;
   if (source) {
     if (!comfyWorkflowMaps(connectionMetadata, workflowId, "init_image")) {
-      fail("unsupported", "Reference images need a ComfyUI workflow with an init_image mapping.", { detailCode: "COMFYUI_INIT_IMAGE_UNMAPPED" });
+      // A saved reference workflow (IP-Adapter) takes the image; the plain workflow stays the fallback.
+      const referenceWorkflowId = comfyReferenceWorkflowId(connectionMetadata);
+      if (referenceWorkflowId) {
+        const fallbackParameters = { ...parameters };
+        return {
+          parameters: { ...plainParameters, workflow_id: referenceWorkflowId, resolvedSourceImages: [{ data: source.data.replace(/^data:[^;,]+;base64,/, ""), mimeType: source.mimeType }], resolvedReferenceImages: [] },
+          fallbackParameters,
+          seed, width, height,
+          notes: [`ComfyUI: reference image sent through workflow ${referenceWorkflowId}.`],
+        };
+      }
+      // No init_image node: generate from the prompt alone instead of failing (text-to-image workflows).
+      return { ...scene, parameters, seed, width, height, notes: ["ComfyUI workflow has no init_image mapping; reference image skipped."] };
     }
     const denoise = clampNum(request.comfy?.denoise, 0, 1, 0.6);
     parameters.resolvedSourceImages = [{ data: source.data.replace(/^data:[^;,]+;base64,/, ""), mimeType: source.mimeType }];
@@ -482,6 +555,369 @@ export function buildComfyParameters(
     parameters.comfyui_field_values = { ...asRecord(parameters.comfyui_field_values), denoise };
   }
   return { ...scene, parameters, seed, width, height, notes: [] };
+}
+
+/** Gemini aspect ratios accepted by Lumiverse's google_gemini provider. */
+export const GEMINI_ASPECT_RATIOS: readonly string[] = Object.freeze(["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"]);
+
+/** The Gemini aspect ratio closest to width:height. */
+export function nearestGeminiAspectRatio(width: number, height: number): string {
+  const target = Math.log(width / height);
+  let best = "1:1";
+  let bestDiff = Infinity;
+  for (const id of GEMINI_ASPECT_RATIOS) {
+    const [w, h] = id.split(":").map(Number);
+    const diff = Math.abs(Math.log(w / h) - target);
+    if (diff < bestDiff) { best = id; bestDiff = diff; }
+  }
+  return best;
+}
+
+/** Gemini parameters (Lumiverse google_gemini provider): aspect ratio from the size, the reference image as an image input. */
+export function buildGeminiParameters(request: ImageGenerateRequest, seedSource: () => number = randomSeed): BuiltImageRequest {
+  const width = clampInt(request.width, 64, 4096, 832);
+  const height = clampInt(request.height, 64, 4096, 1216);
+  const seed = parseSeed(request.seed) ?? seedSource();
+  const parameters: Record<string, unknown> = { aspectRatio: nearestGeminiAspectRatio(width, height) };
+  const given = request.comfy?.sourceImages?.length ? request.comfy.sourceImages : request.comfy?.sourceImage ? [request.comfy.sourceImage] : [];
+  const seen = new Set<string>();
+  const sources = given
+    .map((s) => ({ data: s.data.replace(/^data:[^;,]+;base64,/, ""), mimeType: s.mimeType }))
+    .filter((s) => s.data && !seen.has(s.data) && (seen.add(s.data), true))
+    .slice(0, GEMINI_MAX_REFERENCES);
+  if (sources.length) parameters.resolvedSourceImages = sources;
+  return { parameters, seed, width, height, notes: [] };
+}
+
+/** Aspect ratios NanoGPT's Anima models accept. */
+export const NANOGPT_ASPECT_RATIOS: readonly string[] = Object.freeze(["1:1", "1:2", "2:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "9:21", "21:9"]);
+
+function nearestRatio(width: number, height: number, ratios: readonly string[]): string {
+  const target = Math.log(width / height);
+  let best = "1:1";
+  let bestDiff = Infinity;
+  for (const id of ratios) {
+    const [w, h] = id.split(":").map(Number);
+    const diff = Math.abs(Math.log(w / h) - target);
+    if (diff < bestDiff) { best = id; bestDiff = diff; }
+  }
+  return best;
+}
+
+/** True for NanoGPT's Anima models: image input there is img2img (it copies the picture), so references are not sent. */
+export function isNanoGPTAnimaModel(model: unknown): boolean {
+  return str(model).toLowerCase().startsWith("anima/");
+}
+
+function built0Model(request: ImageGenerateRequest, target: { model?: unknown }): string {
+  return str(request.model) || str(target.model);
+}
+
+/**
+ * NanoGPT parameters (Lumiverse nanogpt provider). That provider only sends prompt/size, so resolution, aspect ratio,
+ * negative prompt and seed go through its raw request override. References go only to non-Anima (edit) models.
+ */
+/** NanoGPT options, read from the Lumiverse connection's default parameters (`inlay*` keys; the provider ignores them). */
+export interface NanoGPTOptions {
+  /** Model used when the scene has no character reference (or the connection model takes none). */
+  noReferenceModel: string;
+  /** Redraw the reference model's picture with Anima image-to-image (Anima look, identity from the first pass). */
+  restyle: boolean;
+  restyleStrength: number;
+  /** Repass strength for scenes with two or more characters (connection key `inlayRestyleSceneStrength`). */
+  restyleSceneStrength: number;
+}
+export const DEFAULT_NANOGPT_OPTIONS: NanoGPTOptions = Object.freeze({ noReferenceModel: "anima/text-to-image", restyle: true, restyleStrength: 0.7, restyleSceneStrength: 0.7 });
+
+/** Added to the negative prompt NanoGPT's Anima gets. */
+export const NANOGPT_ANIMA_EXTRA_NEGATIVE = "weibo username, signature, logo, watermark, text";
+
+export function nanoGPTOptions(defaults: unknown): NanoGPTOptions {
+  const d = asRecord(defaults);
+  const strength = Number(d.inlayRestyleStrength);
+  const scene = Number(d.inlayRestyleSceneStrength);
+  return {
+    noReferenceModel: str(d.inlayNoReferenceModel) || DEFAULT_NANOGPT_OPTIONS.noReferenceModel,
+    // On by default (Lunch chose Seedream then Anima); `inlayAnimaRestyle: false` on the connection turns it off.
+    restyle: d.inlayAnimaRestyle === undefined || d.inlayAnimaRestyle === null || d.inlayAnimaRestyle === "" ? DEFAULT_NANOGPT_OPTIONS.restyle : d.inlayAnimaRestyle === true || d.inlayAnimaRestyle === "true",
+    restyleStrength: Number.isFinite(strength) && strength > 0 && strength <= 1 ? strength : DEFAULT_NANOGPT_OPTIONS.restyleStrength,
+    restyleSceneStrength: Number.isFinite(scene) && scene > 0 && scene <= 1 ? scene : DEFAULT_NANOGPT_OPTIONS.restyleSceneStrength,
+  };
+}
+
+/**
+ * Prompt for a NanoGPT reference (edit) model such as Seedream: plain-language instructions to keep the character of the
+ * reference and draw it in a clean anime style, then the scene tags without Anima's quality/score/artist tags.
+ */
+export function nanoGPTReferencePrompt(prompt: string, labels: readonly string[] = [], identityOnly: readonly boolean[] = []): string {
+  const scene = stripRealismWording(geminiPrompt(animaCharacterSentences(prompt)) || prompt);
+  return "Japanese anime illustration: soft cel shading, thin clean lineart, bright watercolor colors, large expressive anime eyes, simple anime faces. "
+    + "Not manhwa, not webtoon, not semi-realistic, not realistic. "
+    + "Take only the identity from the reference images (face, hair color, hairstyle, eye color, tattoos, outfit and accessories), not their rendering style. "
+    + nanoGPTImageLabels(labels, identityOnly)
+    + `Scene: ${scene}`;
+}
+
+/** "Image 1 is the man, image 2 is the woman." so an edit model keeps each identity on the right person. */
+export function nanoGPTImageLabels(labels: readonly string[], identityOnly: readonly boolean[] = []): string {
+  const seen: Record<string, number> = {};
+  const ordinal = ["", "second ", "third ", "fourth "];
+  const names = labels.map((label) => {
+    const n = (seen[label] = (seen[label] ?? 0) + 1);
+    return `the ${ordinal[n - 1] ?? ""}${label}`;
+  });
+  const parts = names.map((name, i) => `image ${i + 1} is ${name}`);
+  const own = labels.length >= 2 ? `Reference ${parts.join(", ")}; each person takes their identity only from their own image, never from another's. ` : "";
+  const loose = names.filter((_, i) => identityOnly[i]).map((name) => {
+    const i = names.indexOf(name);
+    return `For ${name} (image ${i + 1}) use the image for face, hair and identity only; ignore the clothes in it, ${name}'s outfit is the one described in the text. `;
+  });
+  return own + loose.join("");
+}
+
+/** Reference images Seedream (NanoGPT edit) accepts in one request. */
+export const NANOGPT_MAX_REFERENCES = 10;
+
+/** Gender of each character block of Inlay's flat prompt (blocks after the scene header, separated by blank lines). */
+export function animaCharacterGenders(prompt: string): Array<"man" | "woman" | "person"> {
+  return prompt.split(/\n\s*\n/u).slice(1).map((block) => {
+    const first = block.trim().split(/[,\n]/u)[0]!.trim().toLowerCase();
+    return /^(?:male|1boy|boy|man)$/u.test(first) ? "man" : /^(?:female|1girl|girl|woman)$/u.test(first) ? "woman" : "person";
+  });
+}
+
+/**
+ * Anima mixes the traits of a flat multi-character tag list (Davey's tattoos and tartan trousers ended up on Laiyah,
+ * 2026-12-15). Each character block becomes one labelled sentence ("The man: ...") and a closing line fixes the head count.
+ */
+export function animaCharacterSentences(prompt: string): string {
+  const blocks = prompt.split(/\n\s*\n/u);
+  if (blocks.length < 3) return prompt; // a single character: nothing to keep apart
+  const genders = animaCharacterGenders(prompt);
+  const seen: Record<string, number> = {};
+  const ordinal = ["", "second ", "third ", "fourth "];
+  const people = blocks.slice(1).map((block, i) => {
+    const g = genders[i]!;
+    const n = (seen[g] = (seen[g] ?? 0) + 1);
+    const label = `The ${ordinal[n - 1] ?? ""}${g}`;
+    const [tagLine = "", ...rest] = block.trim().split("\n");
+    const tags = tagLine.split(",").map((t) => t.trim()).filter(Boolean);
+    if (tags.length && /^(?:male|female|other)$/iu.test(tags[0]!)) tags.shift();
+    const action = rest.join(" ").trim();
+    return `${label}: ${tags.join(", ")}.${action ? ` ${action}` : ""}`;
+  });
+  const men = genders.filter((g) => g === "man").length;
+  const women = genders.filter((g) => g === "woman").length;
+  const count = [men ? `${men} ${men > 1 ? "men" : "man"}` : "", women ? `${women} ${women > 1 ? "women" : "woman"}` : ""].filter(Boolean).join(" and ");
+  return `${blocks[0]!.trim()}\n\n${people.join("\n\n")}\n\nOnly ${count || `${people.length} people`} in the picture, nobody else; each keeps only their own hair, clothes, tattoos and accessories.`;
+}
+
+/** Negative tags that keep extra people out of a scene with a known cast. */
+export function animaCastNegative(prompt: string): string {
+  const genders = animaCharacterGenders(prompt);
+  if (!genders.length) return "";
+  const men = genders.filter((g) => g === "man").length;
+  const women = genders.filter((g) => g === "woman").length;
+  return [men <= 1 ? "multiple boys" : "", women <= 1 ? "multiple girls" : "", "extra person", "crowd"].filter(Boolean).join(", ");
+}
+
+/**
+ * Lunch's chosen look (comfy_9_wai_laiyah_soft, 2026-12-15): "soft lighting, light particles, thin lineart, soft shading,
+ * muted colors, painterly". The bright/watercolor tags of the scene header are swapped for "muted colors" on Anima.
+ */
+export function animaSoftStyle(prompt: string): string {
+  const [header = "", ...rest] = prompt.split("\n");
+  const drop = /^(?:bright colors|bright lighting|watercolor|vivid colors|high contrast)$/iu;
+  const tags = header.split(",").map((t) => t.trim()).filter((t) => t && !drop.test(t));
+  if (!tags.some((t) => /^muted colors?$/iu.test(t))) {
+    const at = tags.findIndex((t) => /^soft shading$/iu.test(t));
+    tags.splice(at >= 0 ? at + 1 : tags.length, 0, "muted colors");
+  }
+  return [tags.join(", "), ...rest].join("\n");
+}
+
+/** The prompt NanoGPT's Anima gets: soft style, soft background, one sentence per character, real artist weights. */
+export function nanoGPTAnimaPrompt(rawPrompt: string): string {
+  return animaWeightedArtists(animaCharacterSentences(animaSoftStyle(comfyPrompt(rawPrompt) || rawPrompt)));
+}
+
+/**
+ * Warm palette for the laptop ComfyUI (waiANIMA), test 2026-12-15 (inlay_workflow_compare.jpg): "muted colors" plus dark scene
+ * words (night, backstage, black curtain, black clothes) gave near-greyscale pictures. "muted colors" goes, soft warm light and
+ * natural colors come in, and a dark scene gets a warm light source so it stays readable. No pastel wording (too pink); "warm skin tones, rich colors" tanned pale characters and went orange.
+ */
+const ANIMA_DARK_SCENE = /\b(?:night|evening|dark|dim|dimly lit|backstage|nightclub|bar|candlelight|moonlight|midnight)\b/iu;
+const ANIMA_WARM_STYLE = ["soft warm lighting", "natural colors"];
+export const ANIMA_COLOUR_NEGATIVE = "monochrome, greyscale, desaturated, washed out, muted colors, pastel colors, pink tint";
+export function animaWarmColours(prompt: string): string {
+  const [header = "", ...rest] = prompt.split("\n");
+  const tags = header.split(",").map((t) => t.trim())
+    .filter((t) => t && !/^(?:muted colou?rs?|pastel colou?rs?|monochrome|greyscale|grayscale)$/iu.test(t));
+  const add = ANIMA_WARM_STYLE.filter((t) => !tags.includes(t));
+  if (ANIMA_DARK_SCENE.test(prompt)) {
+    add.push(/\b(?:backstage|stage|concert|venue)\b/iu.test(header) ? "warm stage lights"
+      : /\b(?:outdoors|rooftop|street|city)\b/iu.test(header) ? "warm string lights" : "warm lamplight");
+  }
+  const at = tags.findIndex((t) => /^soft shading$/iu.test(t));
+  tags.splice(at >= 0 ? at + 1 : tags.length, 0, ...add);
+  const body = rest.join("\n").replace(/\b([Dd])imly lit\b/gu, (_, d: string) => (d === "D" ? "Warmly lit" : "warmly lit"))
+    .replace(/\b([Dd])im\b/gu, (_, d: string) => (d === "D" ? "Warm-lit" : "warm-lit"));
+  return [tags.join(", "), ...(rest.length ? [body] : [])].join("\n");
+}
+
+/**
+ * Calm framing for waiANIMA (same test): dutch / tilted / floor-level low angles and "pivoting on one heel" gave twisted
+ * bodies. Those camera tags go, the camera sentence becomes eye level, and a shot size is added when none is given.
+ */
+const ANIMA_ODD_ANGLE_TAG = /^(?:dutch angle|tilted frame|from below|worm's eye view|fisheye|extreme angle)$/iu;
+const ANIMA_ODD_CAMERA = /low[- ]angle|tilted|dutch|near the floor|angled up|from below|worm/iu;
+const ANIMA_SHOT = /upper body|cowboy shot|portrait|full body|close-up|wide shot/iu;
+export const ANIMA_ANATOMY_NEGATIVE = "extra arms, extra legs, twisted torso, distorted perspective";
+export function animaCalmFraming(prompt: string): string {
+  const [header = "", ...rest] = prompt.split("\n");
+  let tags = header.split(",").map((t) => t.trim()).filter(Boolean);
+  const hadOdd = tags.some((t) => ANIMA_ODD_ANGLE_TAG.test(t));
+  tags = tags.filter((t) => !ANIMA_ODD_ANGLE_TAG.test(t));
+  if ((hadOdd || !tags.some((t) => new RegExp(`^(?:${ANIMA_SHOT.source})$`, "iu").test(t))) && !tags.includes("eye level")) tags.push("eye level");
+  if (!ANIMA_SHOT.test(prompt)) tags.push("cowboy shot");
+  if (rest[0]?.trim()) {
+    const [first = "", ...more] = rest[0].split(". ");
+    if (ANIMA_ODD_CAMERA.test(first)) rest[0] = ["Eye-level camera, medium shot.", more.join(". ")].filter(Boolean).join(" ");
+  }
+  const body = rest.join("\n")
+    .replace(/\b([Pp])ivoting (?:sharply )?on (?:one|a|his|her) heel,?\s*/gu, (_, p: string) => (p === "P" ? "Turning, " : "turning, "))
+    .replace(/\boff balance\b/gu, "slightly");
+  return [tags.join(", "), ...(rest.length ? [body] : [])].join("\n");
+}
+
+/** The prompt the laptop ComfyUI (waiANIMA) gets: the NanoGPT Anima prompt with a warm palette and calm framing. */
+export function comfyAnimaPrompt(rawPrompt: string): string {
+  return animaCalmFraming(animaWarmColours(nanoGPTAnimaPrompt(rawPrompt)));
+}
+
+/** The flat prompt escapes the weight brackets of `(@artist:1.2)`; Anima on NanoGPT gets them as real weights again. */
+export function animaWeightedArtists(prompt: string): string {
+  return prompt.replace(/\\\((@(?:[^\\()]|\\\([^)]*\\\))+?):(\d+(?:\.\d+)?)\\\)/g, "($1:$2)");
+}
+
+/** The adult-proportion guard phrases (any provider); the plain adult-age tags ("adult woman", ages) stay. */
+const ADULT_GUARD_WORDING = /\b(?:realistic adult (?:body )?proportions|adult facial features|natural (?:adult )?head-to-body ratio|(?:normal|ordinary) human scale|semi-realistic illustration)\b\s*,?\s*/gi;
+export function stripAdultGuardWording(text: string): string {
+  return text.replace(ADULT_GUARD_WORDING, "").replace(/,\s*,/g, ",").replace(/[ \t]+,/g, ",").replace(/,[ \t]*$/gm, "").trim();
+}
+
+/** Wording written for Anima's adult-proportion guard that pulls reference models (Seedream) toward realism; plain "adult" tags stay. */
+const REALISM_WORDING = /\b(?:realistic adult proportions|realistic proportions|adult facial features|natural head-to-body ratio|normal human scale|fully grown adult|photorealistic|semi-realistic|realistic|glowy skin)\b\s*,?\s*/gi;
+export function stripRealismWording(text: string): string {
+  return text.replace(REALISM_WORDING, "").replace(/,\s*,/g, ",").replace(/\s+,/g, ",").replace(/,\s*$/gm, "").trim();
+}
+
+export interface NanoGPTBuilt extends BuiltImageRequest {
+  /** True when the reference goes to the (edit) model: the prompt is then written in plain language. */
+  referenceSent?: boolean;
+  /** Who each sent reference shows, in order ("man", "woman"...), when one reference per character is sent. */
+  referenceLabels?: string[];
+  /** Per sent reference: true when it shows another outfit of that character (identity only). */
+  referenceIdentityOnly?: boolean[];
+  /** Second pass (Anima image-to-image) on the first picture, when enabled. */
+  restyle?: { model: string; parameters: Record<string, unknown>; strength: number };
+}
+
+function nanoGPTSizeParameters(model: string, width: number, height: number, seed: number, negative: string): Record<string, unknown> {
+  // NanoGPT takes the size as a tier ("1k"/"1.5k") with a separate aspect ratio; a pixel size is refused (Marinara #9725).
+  const tier = Math.max(width, height) > 1280 ? "1.5k" : "1k";
+  const override: Record<string, unknown> = { resolution: tier, aspect_ratio: nearestRatio(width, height, NANOGPT_ASPECT_RATIOS), seed };
+  // Only Anima is sent a negative prompt (edit models such as Seedream take none).
+  if (negative && isNanoGPTAnimaModel(model)) override.negative_prompt = negative;
+  return { size: tier, rawRequestOverride: JSON.stringify(override) };
+}
+
+/**
+ * NanoGPT parameters (Lumiverse nanogpt provider). With a character reference and a reference-capable connection model
+ * (e.g. bytedance/seedream-v5.0-flash/edit) the reference goes to that model; otherwise the no-reference model (Anima)
+ * draws from the tags. Anima never gets the reference (its image input is img2img: it would copy the picture).
+ */
+export function buildNanoGPTParameters(
+  request: ImageGenerateRequest,
+  model: string,
+  seedSource: () => number = randomSeed,
+  options: NanoGPTOptions = DEFAULT_NANOGPT_OPTIONS,
+): NanoGPTBuilt {
+  const width = clampInt(request.width, 64, 4096, 832);
+  const height = clampInt(request.height, 64, 4096, 1216);
+  const seed = parseSeed(request.seed) ?? seedSource();
+  const castNegative = animaCastNegative(String(request.prompt ?? ""));
+  // Anima on NanoGPT sometimes paints a fake "weibo" watermark (test 2026-12-15).
+  const negative = [String(request.negativePrompt ?? "").trim(), castNegative, NANOGPT_ANIMA_EXTRA_NEGATIVE].filter(Boolean).join(", ");
+  const sceneCast = animaCharacterGenders(String(request.prompt ?? "")).length;
+  const notes: string[] = [];
+  const cast = (request.comfy?.castImages ?? []).slice(0, NANOGPT_MAX_REFERENCES);
+  const given = cast.length ? cast : request.comfy?.sourceImages?.length ? request.comfy.sourceImages : request.comfy?.sourceImage ? [request.comfy.sourceImage] : [];
+  const referenceSent = given.length > 0 && !!model && !isNanoGPTAnimaModel(model);
+  const chosen = referenceSent || isNanoGPTAnimaModel(model) ? model : options.noReferenceModel;
+  if (given.length && !referenceSent) notes.push("NanoGPT Anima: reference image not sent (it would be copied as img2img).");
+  const parameters = nanoGPTSizeParameters(chosen, width, height, seed, negative);
+  const sent = cast.length ? cast : given.slice(0, 1);
+  if (referenceSent) parameters.referenceImages = sent.map((s) => ({ data: s.data.replace(/^data:[^;,]+;base64,/, ""), mimeType: s.mimeType }));
+  const out: NanoGPTBuilt = { parameters, seed, width, height, notes, model: chosen, referenceSent };
+  if (referenceSent && cast.length) {
+    out.referenceLabels = cast.map((c) => c.label);
+    out.referenceIdentityOnly = cast.map((c) => c.identityOnly === true);
+    notes.push(`NanoGPT: ${cast.length} character reference(s) sent (${out.referenceLabels.join(", ")}).`);
+  }
+  if (referenceSent && options.restyle) {
+    // Scenes: own strength (0.7 by default; 0.8 tested 2026-12-15 kept the comic look and added a hand).
+    const strength = sceneCast >= 2 ? Math.max(options.restyleStrength, options.restyleSceneStrength) : options.restyleStrength;
+    out.restyle = { model: options.noReferenceModel, parameters: nanoGPTSizeParameters(options.noReferenceModel, width, height, seed, negative), strength };
+    notes.push(`NanoGPT: ${chosen} draws from the reference, then ${options.noReferenceModel} redraws it (strength ${strength}).`);
+  } else if (referenceSent) {
+    notes.push(`NanoGPT: reference sent to ${chosen}.`);
+  }
+  return out;
+}
+
+/** Inlay references sent to Gemini at most (Aperture may add its profile references after them). */
+export const GEMINI_MAX_REFERENCES = 6;
+
+/**
+ * Gemini prompt: the flat (Anima) prompt without the parts meant for Anima/Stable Diffusion models — quality/score tags,
+ * the rating tag and random `@artist` tags — so the style comes from the references and the Aperture profile.
+ */
+export function geminiPrompt(prompt: string): string {
+  const drop = /^(?:score_\d+(?:_up)?|masterpiece|best quality|high quality|amazing quality|very aesthetic|absurdres|safe|sensitive|\(?@.+)$/iu;
+  // Plain/white backgrounds (Inlay's portrait framing) come out flat on Gemini; ask for a painted one instead.
+  const flatBackground = /^(?:white|simple|plain|grey|gray|blank|transparent) background$/iu;
+  let backgroundSwapped = false;
+  return prompt
+    .replace(/\\([()[\]])/gu, "$1") // NovelAI-escaped brackets: \( -> (
+    .split(",")
+    // "realistic" pulls Gemini toward photographic renders; the adult-age wording itself is kept.
+    .map((t) => t.trim().replace(/\brealistic adult proportions\b/giu, "adult proportions"))
+    .map((t) => {
+      if (!flatBackground.test(t)) return t;
+      if (backgroundSwapped) return "";
+      backgroundSwapped = true;
+      return "softly blurred atmospheric painted background with warm light";
+    })
+    .filter((t) => t && !drop.test(t))
+    .join(", ");
+}
+
+/** ComfyUI (Anima) prompt: Inlay's flat portrait backgrounds become a soft, blurred indoor one. */
+export function comfyPrompt(prompt: string): string {
+  const flatBackground = /^(?:white|simple|plain|grey|gray|blank|transparent) background$/iu;
+  let backgroundSwapped = false;
+  return prompt
+    .split(",")
+    .map((t) => t.trim())
+    .map((t) => {
+      if (!flatBackground.test(t)) return t;
+      if (backgroundSwapped) return "";
+      backgroundSwapped = true;
+      return "blurry background, indoors, soft lighting";
+    })
+    .filter(Boolean)
+    .join(", ");
 }
 
 /** AM `byt` @120076 (+ host transport phrasing): is this image error transient? */
@@ -685,22 +1121,40 @@ export function createImageService(deps: ImageServiceDeps): ImageService {
       const config = normalizeConfig(await deps.loadConfig());
       const info = await connection(str(request.connectionId) || config.image.connectionId);
       const target = targetOf(config, info, request.model);
-      const prompt = String(request.prompt ?? "").trim();
+      // No "realistic" guard wording in any positive prompt (Lunch, 2026-12-14): it pulls every model toward realism.
+      const rawPrompt = stripAdultGuardWording(String(request.prompt ?? "").trim());
+      // Inlay's own InlayMix3 workflows (0.10.0) carry their style and negative in the graph: their prompt stays as Inlay wrote it.
+      const mixWorkflow = info.provider === "comfyui" && !!snapProfileSize(readComfyConfig(info.metadata, str(request.comfy?.workflowId) || target.comfyuiWorkflowId), info.defaultParameters);
+      let prompt = isGeminiLumiverseProvider(info.provider)
+        ? geminiPrompt(rawPrompt) || rawPrompt
+        // ComfyUI (waiANIMA): the NanoGPT Anima prompt (per-character sentences, real artist weights) with a warm palette and calm framing.
+        : info.provider === "comfyui" ? (mixWorkflow ? rawPrompt : comfyAnimaPrompt(rawPrompt))
+        : isNanoGPTLumiverseProvider(info.provider) ? comfyPrompt(rawPrompt) || rawPrompt : rawPrompt;
       if (!prompt) fail("bad-request", "The image prompt is empty.", { detailCode: "IMAGE_PROMPT_EMPTY" });
 
       const built =
         target.generationProvider === "novelai"
           ? buildNovelAIParameters(request, config, target, info.defaultParameters, seedSource)
-          : buildComfyParameters(request, config, target, info.metadata, seedSource, info.defaultParameters);
+          : isGeminiLumiverseProvider(info.provider)
+            ? buildGeminiParameters(request, seedSource)
+            : isNanoGPTLumiverseProvider(info.provider)
+              ? buildNanoGPTParameters(request, built0Model(request, target), seedSource, nanoGPTOptions(info.defaultParameters))
+              : buildComfyParameters(request, config, target, info.metadata, seedSource, info.defaultParameters);
       for (const note of built.notes) log("info", note);
+      const nano = isNanoGPTLumiverseProvider(info.provider) ? (built as NanoGPTBuilt) : null;
+      if (nano?.referenceSent) prompt = nanoGPTReferencePrompt(rawPrompt, nano.referenceLabels ?? [], nano.referenceIdentityOnly ?? []);
+      else if (nano && isNanoGPTAnimaModel(str(nano.model))) prompt = nanoGPTAnimaPrompt(rawPrompt);
 
       const input: Record<string, unknown> = {
         connection_id: target.connectionId,
         prompt: built.scenePrompt ?? prompt,
-        negativePrompt: built.sampling?.effort === "medium" ? "" : String(request.negativePrompt ?? ""),
+        negativePrompt: built.sampling?.effort === "medium" ? ""
+          : info.provider === "comfyui" && !mixWorkflow
+            ? [String(request.negativePrompt ?? "").trim(), animaCastNegative(rawPrompt), NANOGPT_ANIMA_EXTRA_NEGATIVE, ANIMA_COLOUR_NEGATIVE, ANIMA_ANATOMY_NEGATIVE].filter(Boolean).join(", ")
+            : String(request.negativePrompt ?? ""),
         model: built.model ?? target.model,
         parameters: built.parameters,
-        includeDataUrl: request.includeData === true,
+        includeDataUrl: request.includeData === true || !!nano?.restyle,
         ...(request.ownerCharacterId ? { owner_character_id: request.ownerCharacterId } : {}),
         ...(request.ownerChatId ? { owner_chat_id: request.ownerChatId } : {}),
         ...(userId ? { userId } : {}),
@@ -755,6 +1209,20 @@ export function createImageService(deps: ImageServiceDeps): ImageService {
         }
       };
 
+      // A failing reference (IP-Adapter) workflow is retried once with the plain workflow, without the reference.
+      const callWithFallback = async (): Promise<Record<string, unknown>> => {
+        try {
+          return await callOnce();
+        } catch (error) {
+          const fallback = built.fallbackParameters;
+          if (!fallback || signal?.aborted) throw error;
+          built.fallbackParameters = undefined;
+          log("warn", `ComfyUI reference workflow failed (${errorMessage(error)}); retrying without the reference.`);
+          input.parameters = fallback;
+          return await callOnce();
+        }
+      };
+
       const attemptLoop = async (): Promise<{ result: Record<string, unknown>; attempts: number }> => {
         let lockWaits = 0;
         let lockWaitedMs = 0;
@@ -762,7 +1230,7 @@ export function createImageService(deps: ImageServiceDeps): ImageService {
           if (signal?.aborted) throw abortError(signal.reason);
           onProgress?.({ label: attempt === 1 ? "Generating image" : `Generating image (retry ${attempt - 1}/${retries})`, labelKo: "이미지 생성 중", ...(attempt > 1 ? { retry: { attempt: attempt - 1, total: retries }, retryCount: `${attempt - 1}/${retries}` } : {}) });
           try {
-            const result = await callOnce();
+            const result = await callWithFallback();
             if (!str(result.imageId) && !str(result.imageDataUrl)) throw new RpcFailure({ code: "provider-error", message: "The image provider returned no image.", retryable: true, detailCode: "IMAGE_EMPTY_RESULT" });
             return { result, attempts: attempt };
           } catch (error) {
@@ -785,6 +1253,10 @@ export function createImageService(deps: ImageServiceDeps): ImageService {
                 retries > 0 && attempt > retries
                   ? { code: base.code === "internal" ? "provider-error" : base.code, message: `Image generation failed after ${attempt} attempts: ${base.message}`, detailCode: "IMAGE_REQUEST_RETRY_EXHAUSTED", retryable: false, details: { cause: base } }
                   : { ...base, code: base.code === "internal" ? "provider-error" : base.code, retryable: base.retryable ?? isRetryableImageError(error) };
+              if (info.provider === "comfyui" && isComfyUnreachable(error)) {
+                rpc.message = `ComfyUI du laptop injoignable : allume le PC et lance ComfyUI dans StabilityMatrix. (${rpc.message})`;
+                rpc.detailCode = "COMFYUI_UNREACHABLE";
+              }
               log("error", `Image generation failed (${target.lumiverseProvider}/${target.model}).`, rpc);
               throw new RpcFailure(rpc, { cause: error });
             }
@@ -797,9 +1269,34 @@ export function createImageService(deps: ImageServiceDeps): ImageService {
         }
       };
 
-      const { result, attempts } = !queue
+      const first = !queue
         ? await attemptLoop()
         : await queue.run(gapMs, attemptLoop, signal, (position, depth) => onProgress?.({ label: "Waiting for the image queue", labelKo: "이미지 생성 대기 중", queue: { position, depth } }));
+      const { attempts } = first;
+      let result = first.result;
+
+      // NanoGPT two-pass mode: Anima redraws the reference model's picture (image-to-image). On failure the first picture stays.
+      const firstPicture = nano?.restyle ? mimeOfDataUrl(result.imageDataUrl) : null;
+      if (nano?.restyle && firstPicture) {
+        try {
+          onProgress?.({ label: "Restyling with Anima", labelKo: "Anima로 다시 그리는 중" });
+          const second = asRecord(await raceAbort(host.imageGen.generate({
+            ...input,
+            model: nano.restyle.model,
+            prompt: nanoGPTAnimaPrompt(rawPrompt),
+            parameters: { ...nano.restyle.parameters, referenceImages: [{ data: firstPicture.data, mimeType: firstPicture.mimeType }], strength: nano.restyle.strength },
+            includeDataUrl: request.includeData === true,
+          } as unknown as Parameters<SpindleHost["imageGen"]["generate"]>[0]) as Promise<unknown>, signal));
+          if (str(second.imageId) || str(second.imageDataUrl)) {
+            const firstId = str(result.imageId);
+            result = second;
+            if (firstId) void host.images.delete(firstId, userId).catch(() => undefined);
+          }
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          log("warn", `NanoGPT Anima restyle failed (${errorMessage(error)}); keeping the reference model's picture.`);
+        }
+      }
 
       const imageId = str(result.imageId);
       const data = mimeOfDataUrl(result.imageDataUrl);

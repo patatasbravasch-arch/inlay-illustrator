@@ -13657,6 +13657,7 @@ function createGenerationBatchExecutor(e, t, r, n, a) {
                   N = M ? { ...K, ...(O ? { seed: "" } : {}), width: M.width, height: M.height } : K,
                   H = _ === "comfy-ui" ? resolveComfyWorkflowProfile(m.comfyUI?.workflowProfileId) : null;
                 let B = m.references?.(S.actors, void 0, L.artistId) ?? [];
+                const inlayCastRefs = _ === "comfy-ui" ? (m.castReferences?.(S.actors) ?? []) : [];
                 O && !S.actors.length && (B = B.filter((ve) => ve.role === "artist"));
                 const X = _ === "comfy-ui" ? B[0] : void 0,
                   F = X?.role !== "character" ? X : void 0,
@@ -13749,6 +13750,7 @@ function createGenerationBatchExecutor(e, t, r, n, a) {
                                 profile: H,
                                 outfitReference: re,
                                 characterReference: Y,
+                                ...(inlayCastRefs.length ? { castReferences: inlayCastRefs } : {}),
                                 completionTimeoutMs: m.comfyUI?.completionTimeoutMs,
                               },
                             }
@@ -36619,10 +36621,11 @@ function Mbt(e = amEnv.now, t = {}) {
     };
   }
 // AM Tbt @105209
+// Lunchberry local: planner retries wait 5, 15, 30, then 60 s (was 1-30 s for 429/503 and 0.1 s otherwise).
+const INLAY_LLM_RETRY_DELAYS_MS = [5000, 15000, 30000, 60000];
 function Tbt(e, t) {
-    const r = e.httpStatus || e.status,
-      n = r === 429 || r === 503 ? Math.min(3e4, 1e3 * 2 ** Math.min(t, 5)) : 100;
-    return Math.max(n, J$(e, t + 1), Number.isFinite(e.retryAfterMs) ? Math.max(0, e.retryAfterMs) : 0);
+    const n = INLAY_LLM_RETRY_DELAYS_MS[Math.min(Math.max(0, t), INLAY_LLM_RETRY_DELAYS_MS.length - 1)];
+    return Math.max(n, J$(e, t + 1), Number.isFinite(e.retryAfterMs) ? Math.min(6e4, Math.max(0, e.retryAfterMs)) : 0);
   }
 // AM Dbt @105214
 async function Dbt(e, t, r, n, a) {
@@ -36637,7 +36640,7 @@ async function Dbt(e, t, r, n, a) {
         const c = s,
           l = c?.httpStatus || c?.status || 0;
         if (((o = l === 429 || l === 503 ? o + 1 : 0), c?.name === "AbortError")) throw s;
-        if (i >= t || !Y$(s)) throw new Ol(`${e}: ${s instanceof Error ? s.message : String(s)}`, e, { cause: s });
+        if (i >= Math.min(t, INLAY_LLM_RETRY_DELAYS_MS.length) || !(Y$(s) || s instanceof TypeError)) throw new Ol(`${e}: ${s instanceof Error ? s.message : String(s)}`, e, { cause: s });
         try {
           a?.(i + 2, s);
         } catch {}
@@ -36649,7 +36652,7 @@ async function Dbt(e, t, r, n, a) {
               () => {
                 (r?.removeEventListener("abort", m), d());
               },
-              Tbt(c ?? {}, Math.max(0, o - 1)),
+              Tbt(c ?? {}, i),
             );
           (r?.addEventListener("abort", m, { once: !0 }), r?.aborted && m());
         });
@@ -37620,6 +37623,7 @@ function createV5Orchestrator(e, t, r, n = Object.freeze({ build: buildV5Execute
                     ...(Te ? { onEvent: (se) => d.onEvent?.({ ...se, analysisComplete: !1 }) } : {}),
                     references: (se, me, ne) =>
                       d.references?.(at.get(se)?.actors ?? se, at.get(se)?.selectedName, ne) ?? [],
+                    castReferences: (se) => d.castReferences?.(at.get(se)?.actors ?? se) ?? [],
                     ...(d.persistGeneratedImage
                       ? {
                           persistGeneratedImage: async (se, me, ne, Ae) => {
@@ -38680,6 +38684,37 @@ function buildAnalyzerContextInputs(e) {
           O = S.find((D) => D.id === C),
           z = rn_932(_.runtime.generationProvider) ? Ixe_932(fr(e.source?.id), k) : yW_932(_.novelai, O);
         return [...R, ...z];
+      },
+      // Inlay (NanoGPT edit models): the reference of every actor in the scene, in actor order, with the actor's gender.
+      // An actor whose current outfit has no reference falls back to another reference of the same character
+      // (current form first), sent as identity only: the outfit then comes from the text.
+      castReferences: (j) => {
+        const A = c(),
+          C = fr(e.source?.id),
+          _ = dT(A, e.source, r),
+          R = e.activePersona?.imageAsset,
+          O = new Map();
+        for (const z of kO_932(A, C, _, j, r, R)) {
+          const D = `${z.participantType}:${z.identityKey}`,
+            $ = O.get(D);
+          (!$ || (!$.reference && z.reference)) && O.set(D, z);
+        }
+        return [...O.values()].flatMap((z) => {
+          const D = j[z.position],
+            $ = { gender: z.gender, participantType: z.participantType, actorId: D?.actorId };
+          if (z.reference) return [{ ...$, reference: z.reference, identityOnly: !1 }];
+          const M = _[z.identityKey];
+          if (!D || !M) return [];
+          const L = fr(D.selectedFormId) || M.defaultFormId,
+            K = [...M.forms.filter((N) => N.id === L), ...M.forms.filter((N) => N.id !== L)];
+          for (const N of K)
+            for (const H of N.outfits ?? []) {
+              if (N.id === L && H.id === fr(D.selectedOutfitId)) continue;
+              const B = kO_932(A, C, _, [{ ...D, selectedFormId: N.id, selectedOutfitId: H.id }], r, R)[0];
+              if (B?.reference) return [{ ...$, reference: B.reference, identityOnly: !0 }];
+            }
+          return [];
+        });
       },
       seedSetting: (j) => sxt(c(), j),
       visualContinuity: buildVisualContinuityContext(

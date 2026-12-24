@@ -146,7 +146,19 @@ export function generationProviderFromLumiverse(providerId: unknown): Generation
   const id = trimString(providerId).toLowerCase();
   if (id === "novelai") return "novelai";
   if (id === "comfyui" || id === "comfy-ui") return "comfy-ui";
+  // Gemini (e.g. through the local Aperture bridge) takes a flat prompt and image references like ComfyUI does.
+  if (id === "google_gemini") return "comfy-ui";
+  // NanoGPT (Anima and other hosted models) takes the same flat Anima prompt.
+  if (id === "nanogpt") return "comfy-ui";
   return null;
+}
+/** Lumiverse's NanoGPT image provider: routed through the ComfyUI (Anima) path, with NanoGPT request parameters. */
+export function isNanoGPTLumiverseProvider(providerId: unknown): boolean {
+  return trimString(providerId).toLowerCase() === "nanogpt";
+}
+/** Lumiverse's Gemini image provider: routed through the ComfyUI path, with Gemini request parameters. */
+export function isGeminiLumiverseProvider(providerId: unknown): boolean {
+  return trimString(providerId).toLowerCase() === "google_gemini";
 }
 export function promptCodecForProvider(provider: GenerationProvider): PromptCodecId {
   return PROVIDER_CAPABILITIES[provider].promptCodecId;

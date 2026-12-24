@@ -179,13 +179,17 @@ describe("pipeline end to end over the real engine", () => {
       await pipeline.handleGenerationEnded({ chatId: CHAT_ID, messageId: "m1", generationType: "normal" });
       await waitFor(() => finished(fx).length > 0);
       expect(finished(fx)[0]!.error).toBeUndefined();
-      expect(reads).toEqual(mode === "disabled" ? [] : ["test-ref"]);
+      // ComfyUI reads it twice: the single reference and the one-per-character list (castReferences).
+      expect(reads).toEqual(mode === "disabled" ? [] : mode === "comfyui" ? ["test-ref", "test-ref"] : ["test-ref"]);
       const request = fx.imageRequests[0]!;
       if (mode === "v5") expect(request.novelai?.characterReferences?.[0]).toMatchObject({
         data: "QUJD", strength: 2.25, type: "character", preferSameOutfit: true,
       });
       else expect(request.novelai?.characterReferences).toBeUndefined();
-      if (mode === "comfyui") expect(request.comfy?.sourceImage?.data).toBe("QUJD");
+      if (mode === "comfyui") {
+        expect(request.comfy?.sourceImage?.data).toBe("QUJD");
+        expect(request.comfy?.castImages).toEqual([{ data: "QUJD", mimeType: "image/png", label: "man" }]);
+      }
       else expect(request.comfy).toBeUndefined();
     } finally {
       pipeline.dispose();
@@ -396,6 +400,34 @@ describe("pipeline end to end over the real engine", () => {
       setEngineEnv(null);
     }
   }, 30000);
+
+  test("a character whose current outfit has no reference sends another one as identity only", async () => {
+    setEngineEnv(seededEnv(17));
+    const outfit = (id: string, extra: object = {}) => ({ id, label: id, name: id, top: `${id} shirt`, status: "ready", ...extra });
+    const form = { id: "form_default", label: "Default", gender: "male", humanlike: true,
+      outfits: [outfit("plain"), outfit("pictured", { referenceEnabled: true, referenceAsset: { key: "other-outfit", name: "o.png", ext: "png" } })],
+      defaultOutfitId: "plain", basePromptGroups: { "hair.color": ["blue hair"] }, reference: { enabled: true } };
+    const fx = createPipelineFixture({ config: {
+      image: { provider: "comfyui", model: "anima", connectionId: "img-1" },
+      runtime: { generationAutoRetryCount: 0, comfyuiCharacterReferenceEnabled: true },
+      characterPrompt: { personaSettings: { selectedPersonaKey: "", sourceScopes: {}, profiles: {
+        "persona-1": { forms: { defaultFormId: "form_default", forms: [form] } },
+      } } },
+    } });
+    fx.services.imageBytes.getAsset = async () => ({ data: "QUJD", mimeType: "image/png" });
+    fx.llmReplies.push((request: LlmCompleteRequest) => scriptedV5Analyzer(request));
+    const { pipeline } = createPipelineModule(fx.services);
+    try {
+      await pipeline.handleGenerationEnded({ chatId: CHAT_ID, messageId: "m1", generationType: "normal" });
+      await waitFor(() => finished(fx).length > 0);
+      expect(finished(fx)[0]!.error).toBeUndefined();
+      expect(fx.imageRequests[0]!.comfy?.sourceImage).toBeUndefined();
+      expect(fx.imageRequests[0]!.comfy?.castImages).toEqual([{ data: "QUJD", mimeType: "image/png", label: "man", identityOnly: true }]);
+    } finally {
+      pipeline.dispose();
+      setEngineEnv(null);
+    }
+  });
 
   test("scene maps follow their original slot through dispatch, zoom and optional regeneration", async () => {
     setEngineEnv(seededEnv(20));

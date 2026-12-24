@@ -180,6 +180,8 @@ export interface AnalyzerContextInputs {
   v5PromptContext(identityKeys: string[]): Record<string, unknown>;
   referenceSelection?: { names: string[]; instruction: string };
   references(actors: ImageActorLike[], selectedName?: string, artistId?: string): CharacterReference[];
+  /** Inlay: one reference per character of the scene, in actor order (NanoGPT edit models, ComfyUI cast workflows). */
+  castReferences(actors: ImageActorLike[]): Array<{ gender: string; participantType: string; actorId?: string; reference: CharacterReference; identityOnly: boolean }>;
   /** Per-actor seed setting (`sxt`). */
   seedSetting(actors: ImageActorLike[]): { key?: string; seed: string; fixed: boolean };
   visualContinuity: VisualContinuityContext;

@@ -116,6 +116,7 @@ export function jsonModeParameters(provider: string): Record<string, unknown> {
  *   `vendor/` prefix stands in for it on OpenRouter-style ids.
  * AM picks the rule by request format; Lumiverse hides the format, so the Claude and Gemini lists apply to every provider.
  */
+// Lunchberry local: also GPT-5.x point releases (gpt-5.5 answered "temperature does not support 0.2"), except gpt-5.1, which accepts it.
 export function omitsTemperature(model: string, provider = ""): boolean {
   const full = model.trim().toLowerCase();
   const m = full.split("/").at(-1) ?? "";
@@ -130,7 +131,7 @@ export function omitsTemperature(model: string, provider = ""): boolean {
   if (/anthropic|claude|google|gemini|vertex/i.test(provider)) return false;
   return (
     /(?:^|\/)gpt-oss(?::|[-.]|$)/.test(full) ||
-    (!/^gpt-6(?:\.1-terra|-(?:sol|luna))(?:$|-)/.test(m) && /^(?:o[134](?:[-.]|$)|gpt-5(?:-mini|-nano|-pro)?(?:$|-20)|gpt-6(?:[-.]|$))/.test(m)) ||
+    (!/^gpt-6(?:\.1-terra|-(?:sol|luna))(?:$|-)/.test(m) && /^(?:o[134](?:[-.]|$)|gpt-5(?:\.(?!1(?:$|\D))\d+)?(?:-mini|-nano|-pro)?(?:$|-20)|gpt-6(?:[-.]|$))/.test(m)) ||
     /^gemini-(?:3|2\.5-pro)(?:[.-]|$)/.test(m) ||
     /^glm-5\.3(?:[-:]|$)/.test(m)
   );
@@ -779,6 +780,46 @@ export function createLlmService(deps: LlmServiceDeps): LlmService {
     }
   }
 
+  // Lunchberry local: planner fallback connections, read from config/analysis-fallback.json:
+  // {"fallbacks": [{"connectionId": "...", "model": "..."}, ...]} (tried in order) or {"connectionId": "...", "model": "..."}.
+  // Delete the file or set "enabled": false to turn it off.
+  const ANALYSIS_FALLBACK_PATH = "config/analysis-fallback.json";
+  const FALLBACK_CODES = ["ANALYZER_HTTP", "ANALYZER_NETWORK", "ANALYZER_TIMEOUT", "ANALYZER_PROVIDER_INTERRUPTED", "ANALYZER_EMPTY_RESPONSE"];
+  async function readAnalysisFallbacks(): Promise<Array<{ connectionId: string; model: string }>> {
+    try {
+      const j = JSON.parse(String(await (host as any).userStorage.read(ANALYSIS_FALLBACK_PATH, userId)));
+      if (!j || j.enabled === false)
+        return [];
+      const list = Array.isArray(j.fallbacks) ? j.fallbacks : [j];
+      return list.filter((f: any) => f && f.enabled !== false && typeof f.connectionId === "string" && f.connectionId.trim()).map((f: any) => ({ connectionId: f.connectionId.trim(), model: typeof f.model === "string" ? f.model.trim() : "" }));
+    } catch {}
+    return [];
+  }
+  async function runWithFallback(request: LlmCompleteRequest, options: LlmCallOptions, defaultRetries: "config" | number): Promise<LlmCompleteResult> {
+    try {
+      return await run(request, options, defaultRetries);
+    } catch (error) {
+      if (isAbortLike(error) || options.signal?.aborted || !(error instanceof AnalyzerClientErrorClass) || !FALLBACK_CODES.includes((error as AnalyzerClientError).code))
+        throw error;
+      const fallbacks = await readAnalysisFallbacks();
+      let last: any = error;
+      for (const [i, fb] of fallbacks.entries()) {
+        const label = `fallback ${i + 1}/${fallbacks.length}${fb.model ? " (" + fb.model + ")" : ""}`;
+        log("warn", `${request.purpose}: ${i === 0 ? "main connection" : "previous fallback"} failed (${last.code ?? "error"}${last.httpStatus ? " " + last.httpStatus : ""}); trying ${label}.`);
+        try {
+          const result = await run({ ...request, settings: { ...request.settings ?? {}, connectionId: fb.connectionId, model: fb.model } }, options, defaultRetries);
+          log("info", `${request.purpose}: ${label} answered (${Math.round(result.latencyMs / 100) / 10} s).`);
+          return result;
+        } catch (fallbackError) {
+          if (isAbortLike(fallbackError) || options.signal?.aborted)
+            throw fallbackError;
+          log("warn", `${request.purpose}: ${label} failed: ${errorMessage(fallbackError).slice(0, 300)}`);
+          last = fallbackError;
+        }
+      }
+      throw error;
+    }
+  }
   const service: LlmService = {
     async complete(request, options = {}) {
       try {
@@ -799,7 +840,7 @@ export function createLlmService(deps: LlmServiceDeps): LlmService {
           const timeoutMs = Number(o.timeoutMs);
           const maxOutputTokens = Number(o.maxOutputTokens ?? o.maxTokens);
           const partitioned = partitionMessages(o.cachePartition);
-          const result = await run(
+          const result = await runWithFallback(
             {
               purpose: str(o.purpose) || clientOptions.purpose || "analyzer",
               messages: partitioned?.messages ?? messages.map(toLlmMessage),

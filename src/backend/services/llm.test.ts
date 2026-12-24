@@ -56,7 +56,7 @@ describe("llm helpers", () => {
     expect(omitsTemperature("gemini-4-neon")).toBe(false);
     expect(omitsTemperature("gemini-4-hydrogen-0601")).toBe(false);
     // _S `mandatory` (new in the OpenAI-format bodies): only off Anthropic and native Google connections.
-    for (const m of ["gpt-5", "gpt-5-mini", "gpt-5-2025-08-07", "o3-mini", "o1", "gpt-6", "gpt-6.2", "openai/gpt-oss-120b", "gpt-oss:20b", "gemini-2.5-pro", "glm-5.3", "openai/gpt-5"]) {
+    for (const m of ["gpt-5", "gpt-5-mini", "gpt-5-2025-08-07", "o3-mini", "o1", "gpt-6", "gpt-6.2", "openai/gpt-oss-120b", "gpt-oss:20b", "gemini-2.5-pro", "glm-5.3", "openai/gpt-5", "gpt-5.5", "gpt-5.5-mini", "openai/gpt-5.4"]) {
       expect([m, omitsTemperature(m, "openai")]).toEqual([m, true]);
     }
     for (const m of ["gpt-6-sol", "gpt-6-luna-mini", "gpt-6.1-terra", "gpt-5.6-luna", "gpt-5.1", "gpt-4o", "glm-5.2", "gemini-2.5-flash", "o2"]) {

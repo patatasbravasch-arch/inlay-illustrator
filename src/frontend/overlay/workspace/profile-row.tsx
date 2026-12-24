@@ -135,6 +135,7 @@ export function ProfileRow(props: ProfileRowProps) {
             selectLabel={COMMON_LABELS.selectReferenceOf(props.titleText)}
             onSelect={() => props.onOpenReference(form.id)}
             onCrop={props.onCropReference && referenceAsset ? () => props.onCropReference!(form.id) : undefined}
+            onClear={form.reference?.defaultAsset ? () => commit((c) => { const f = findForm(c, form.id); return patchForm(c, f.id, { reference: { ...(f.reference ?? {}), defaultAsset: null } }); }) : undefined}
             onZoom={setZoomUrl}
           />
         }

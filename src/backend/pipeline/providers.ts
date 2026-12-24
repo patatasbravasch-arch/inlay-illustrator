@@ -432,6 +432,23 @@ export function createNovelAIAdapter(services: BackendServices, registry: Provid
   };
 }
 
+/** Bytes of each character's reference for NanoGPT edit models, labelled by gender ("man" / "woman" / "person"). */
+async function prepareCastImages(services: BackendServices, given: unknown, signal?: AbortSignal) {
+  const out: Array<{ data: string; mimeType: string; label: string; identityOnly?: boolean }> = [];
+  for (const raw of Array.isArray(given) ? given : []) {
+    const entry = rec(raw);
+    const reference = rec(entry.reference);
+    try {
+      const bytes = toImageBytes(reference.image) ?? (await services.imageBytes.getAsset(withCrop(reference) as unknown as AssetRef, { signal }));
+      const gender = str(entry.gender).toLowerCase();
+      out.push({ ...bytes, label: gender === "male" ? "man" : gender === "female" ? "woman" : "person", ...(entry.identityOnly === true ? { identityOnly: true } : {}) });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
+  }
+  return out;
+}
+
 export function createComfyAdapter(services: BackendServices, registry: ProviderRunRegistry): ImageProviderAdapter {
   return {
     provider: "comfy-ui",
@@ -442,8 +459,12 @@ export function createComfyAdapter(services: BackendServices, registry: Provider
       options.onEvent?.({ type: "stage", provider: "comfy-ui", requestId: "", stage: "connecting" });
       // AM lht 114092: outfit / character reference bytes prepared by comfyUIReferences.prepare
       const outfit = toImageBytes(request.outfitReference);
-      const source = outfit ?? toImageBytes(request.characterReference);
+      const characterBytes = toImageBytes(request.characterReference);
+      const source = outfit ?? characterBytes;
       const sceneLayout = readLayout(rec(request.providerRef).sceneLayout ?? request.sceneLayout);
+      // Gemini connections take several references: send both (ComfyUI keeps using `sourceImage` only).
+      const sources = [outfit, characterBytes].filter((b): b is NonNullable<typeof b> => !!b);
+      const castImages = await prepareCastImages(services, request.castReferences, signal);
       const seedText = normalizeSeed(request.seed);
       const result = await generateImage(
         services,
@@ -454,7 +475,7 @@ export function createComfyAdapter(services: BackendServices, registry: Provider
           width: Math.max(1, Math.round(Number(request.width) || 832)),
           height: Math.max(1, Math.round(Number(request.height) || 1216)),
           seed: seedText ? Number(seedText) : randomSeed(),
-          comfy: { ...(ctx.comfyuiWorkflowId ? { workflowId: ctx.comfyuiWorkflowId } : {}), ...(source ? { sourceImage: source } : {}),
+          comfy: { ...(ctx.comfyuiWorkflowId ? { workflowId: ctx.comfyuiWorkflowId } : {}), ...(source ? { sourceImage: source } : {}), ...(sources.length ? { sourceImages: sources } : {}), ...(castImages.length ? { castImages } : {}),
             ...(sceneLayout ? { sceneLayout } : {}) },
           ...(ctx.connectionId ? { connectionId: ctx.connectionId } : {}),
           ...(ctx.model ? { model: ctx.model } : {}),

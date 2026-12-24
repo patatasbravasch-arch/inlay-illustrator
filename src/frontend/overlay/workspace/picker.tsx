@@ -226,8 +226,7 @@ function usePickerModel(ctx: WorkspaceCtx, target: PickerTarget): PickerModel {
         store.patch({ staged: isSelected ? null : asset, stagedTouched: true });
         return;
       }
-      // Character reference keeps at least one selection.
-      if (isSelected && kind === "character-reference") return;
+      // Clicking the selected reference again unsets it (Lunch, 2026-12-15: references could not be removed at all).
       void applyReference(isSelected ? null : asset);
     },
     commit: async () => {

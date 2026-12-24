@@ -17,7 +17,7 @@ import {
 } from "../../../shared/contract/character.js";
 import type { OutfitImageTarget } from "../../../shared/contract/rpc.js";
 import { DockLayout } from "../shell/dock.js";
-import { IconButton, MoreIcon, PlusIcon, Select, cn } from "../ui/index.js";
+import { IconButton, MoreIcon, PlusIcon, Select, XIcon, cn } from "../ui/index.js";
 import type { WorkspaceCtx } from "./context.js";
 import { formSaver } from "./data.js";
 import { useFormDraftView } from "./drafts.js";
@@ -109,7 +109,23 @@ function useOutfitModel({ ctx, owner, draftKey, source }: OutfitPaneModel) {
   };
 }
 
-function OutfitTile({ outfit, isDefault, label, onSelect, fallbackUrl, visible }: { outfit: Outfit; isDefault: boolean; label: string; onSelect?: () => void; fallbackUrl?: string | null; visible: boolean }) {
+/** Unsets an outfit's reference and its generated outfit picture (outfitReferenceAsset falls back to imageAsset). */
+function clearOutfitReference(c: FormCollection, formId: string, outfitId: string): FormCollection {
+  const next = patchOutfit(c, formId, outfitId, { referenceAsset: null });
+  return {
+    ...next,
+    forms: next.forms.map((f) => ({
+      ...f,
+      outfits: f.outfits.map((o) => {
+        if (o.id !== outfitId) return o;
+        const { imageAsset: _image, ...rest } = o;
+        return rest as Outfit;
+      })
+    }))
+  };
+}
+
+function OutfitTile({ outfit, isDefault, label, onSelect, onClear, fallbackUrl, visible }: { outfit: Outfit; isDefault: boolean; label: string; onSelect?: () => void; onClear?: () => void; fallbackUrl?: string | null; visible: boolean }) {
   const asset = outfitReferenceAsset(outfit);
   const url = useAssetUrl(asset);
   const shown = url ?? (isDefault ? fallbackUrl ?? null : null);
@@ -124,6 +140,7 @@ function OutfitTile({ outfit, isDefault, label, onSelect, fallbackUrl, visible }
       {isDefault ? <OverlayBadge className="pointer-events-none absolute top-1 left-1">{COMMON_LABELS.defaultBadge}</OverlayBadge> : null}
       {aiBadge ? <span class="pointer-events-none absolute top-1 right-1">{aiBadge}</span> : null}
       {shown ? <IconButton size="icon" label={COMMON_LABELS.zoomOf(asset?.name || label)} title={COMMON_LABELS.zoom} onClick={() => setZoom(true)} className="absolute bottom-1 left-1 size-7 bg-background/70 text-foreground"><ZoomInIcon /></IconButton> : null}
+      {asset && onClear ? <IconButton size="icon" label={COMMON_LABELS.removeReferenceOf(asset.name || label)} title={COMMON_LABELS.removeReference} onClick={onClear} className="absolute right-1 bottom-1 size-7 bg-background/70 text-foreground hover:bg-background/90"><XIcon /></IconButton> : null}
       <ImageViewer open={zoom} url={shown} alt={label} onClose={() => setZoom(false)} />
     </div>
   );
@@ -178,7 +195,8 @@ function OutfitCard({ model, ctx, owner, formId, outfit, index, active, onActiva
       </div>
       <div class={cn("grid min-w-0 gap-1.5", ctx.provider.referenceUiVisible || owner.kind === "persona" ? "grid-cols-[7rem_minmax(0,1fr)]" : "grid-cols-1")}>
         <OutfitTile outfit={outfit} isDefault={isDefault} label={label} visible={ctx.provider.referenceUiVisible || owner.kind === "persona"} fallbackUrl={owner.kind === "persona" ? owner.avatarUrl : null}
-          onSelect={() => { ctx.sessions.update(ctx.characterId, { returnTarget: owner.kind === "persona" ? "persona-outfit" : "outfit" }); openPicker(ctx, pickerTarget); }} />
+          onSelect={() => { ctx.sessions.update(ctx.characterId, { returnTarget: owner.kind === "persona" ? "persona-outfit" : "outfit" }); openPicker(ctx, pickerTarget); }}
+          onClear={() => model.commit((c) => clearOutfitReference(c, formId, outfit.id))} />
         <div class="grid min-w-0 content-start gap-1.5">
           <BufferedField label={OUTFIT_LABELS.name} placeholder={OUTFIT_LABELS.name} value={outfit.label === "기본 의상" || /^의상 \d+$/u.test(outfit.label) ? label : outfit.label} onChange={(v) => { if (v.trim()) set({ label: v }); }} />
           <BufferedField label={OUTFIT_LABELS.description} placeholder={OUTFIT_LABELS.description} value={outfit.description} onChange={(v) => set({ description: v })} />

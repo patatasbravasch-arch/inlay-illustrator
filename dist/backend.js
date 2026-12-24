@@ -2003,6 +2003,9 @@ function effectiveRecognitionKeys(baseKeys, custom, extra = []) {
   const parsed = parseCustomLorebookKeys(custom);
   return parsed.replacesBaseKeys ? parsed.keys : uniqueStringsCaseInsensitive([...baseKeys, ...parsed.keys, ...extra]);
 }
+function replaceRecognitionKeys(keys) {
+  return { version: 1, mode: "replace", keys: splitLoreKeys(keys) };
+}
 var defaultPresets = default_presets_default;
 var DEFAULT_ARTIST_PRESETS = defaultPresets.DEFAULT_ARTIST_PRESETS;
 var DEFAULT_SELECTED_ARTIST_ID = "none";
@@ -4646,7 +4649,17 @@ function generationProviderFromLumiverse(providerId) {
     return "novelai";
   if (id === "comfyui" || id === "comfy-ui")
     return "comfy-ui";
+  if (id === "google_gemini")
+    return "comfy-ui";
+  if (id === "nanogpt")
+    return "comfy-ui";
   return null;
+}
+function isNanoGPTLumiverseProvider(providerId) {
+  return trimString(providerId).toLowerCase() === "nanogpt";
+}
+function isGeminiLumiverseProvider(providerId) {
+  return trimString(providerId).toLowerCase() === "google_gemini";
 }
 function promptCodecForProvider(provider) {
   return PROVIDER_CAPABILITIES[provider].promptCodecId;
@@ -5678,6 +5691,7 @@ var RPC_METHODS = [
   "roster.setActive",
   "roster.setSourceConnected",
   "recognitionKeys.set",
+  "roster.import",
   "customCharacters.create",
   "customCharacters.update",
   "customCharacters.remove",
@@ -6156,6 +6170,204 @@ function normalizeAtelierStore(raw, now = new Date(0).toISOString()) {
   return { document: document2, issues };
 }
 var ANALYSIS_RECORD_MAX_BYTES = 512 * 1024;
+// src/shared/contract/roster-transfer.ts
+var ROSTER_EXPORT_SCHEMA = "inlay-illustrator.roster";
+var ROSTER_EXPORT_VERSION = 1;
+var ROSTER_EXPORT_MAX_BYTES = 4 * 1024 * 1024;
+var ROSTER_EXPORT_MAX_PEOPLE = 500;
+var LEGACY_FORM_MAPS = ["basePromptGroups", "lorebookPrompts", "lorebookNegativePrompts", "lorebookPromptGenders", "characterReferences", "outfitPrompts"];
+function hasStoredForms(cp, promptKey) {
+  if (hasOwn(asRecord(cp.characterForms), promptKey))
+    return true;
+  return LEGACY_FORM_MAPS.some((map) => hasOwn(asRecord(cp[map]), promptKey));
+}
+var KINDS = new Set(["lore", "description", "custom"]);
+function parseCustomKeys(value) {
+  if (Array.isArray(value))
+    return splitRecognitionKeys(value);
+  const r = asRecord(value);
+  if (r.version === 1 && r.mode === "replace")
+    return { version: 1, mode: "replace", keys: parseCustomLorebookKeys(value).keys };
+  return;
+}
+function parseRosterExport(input) {
+  let raw = input;
+  if (typeof input === "string") {
+    if (new TextEncoder().encode(input).length > ROSTER_EXPORT_MAX_BYTES)
+      return { ok: false, error: "The roster file is too large." };
+    try {
+      raw = JSON.parse(input);
+    } catch {
+      return { ok: false, error: "The file is not valid JSON." };
+    }
+  }
+  if (!isPlainObject(raw) || raw.schema !== ROSTER_EXPORT_SCHEMA)
+    return { ok: false, error: "This is not an Inlay Illustrator roster file." };
+  if (typeof raw.version !== "number" || raw.version > ROSTER_EXPORT_VERSION)
+    return { ok: false, error: "This roster file comes from a newer version of Inlay Illustrator." };
+  if (raw.version !== ROSTER_EXPORT_VERSION)
+    return { ok: false, error: "Unsupported roster file version." };
+  const rawPeople = asArray(raw.people);
+  if (!Array.isArray(raw.people) || rawPeople.length === 0)
+    return { ok: false, error: "The roster file has no people." };
+  if (rawPeople.length > ROSTER_EXPORT_MAX_PEOPLE)
+    return { ok: false, error: `The roster file has more than ${ROSTER_EXPORT_MAX_PEOPLE} people.` };
+  const people = [];
+  for (const [index, item] of rawPeople.entries()) {
+    const p = asRecord(item);
+    const title = trimString(p.title);
+    const kind = p.kind;
+    if (!title || !KINDS.has(kind))
+      return { ok: false, error: `Person ${index + 1} has no name or an unknown kind.` };
+    const person = {
+      title,
+      kind,
+      active: p.active !== false,
+      recognitionKeys: splitRecognitionKeys(p.recognitionKeys),
+      appearanceDescription: trimString(p.appearanceDescription)
+    };
+    if (kind !== "custom") {
+      const worldBookId = trimString(p.worldBookId);
+      const entryId = trimString(p.entryId);
+      if (worldBookId && entryId)
+        Object.assign(person, { worldBookId, entryId });
+      if (trimString(p.worldBookName))
+        person.worldBookName = trimString(p.worldBookName);
+      const keys = parseCustomKeys(p.customLorebookKeys);
+      if (keys)
+        person.customLorebookKeys = keys;
+    }
+    if (p.forms !== undefined && p.forms !== null) {
+      if (!isPlainObject(p.forms))
+        return { ok: false, error: `Person ${index + 1} (${title}) has invalid appearance forms.` };
+      person.forms = normalizeFormCollection(p.forms);
+    }
+    if (isPlainObject(p.seed))
+      person.seed = { seed: trimString(p.seed.seed), fixed: p.seed.fixed === true };
+    if (p.origin === "ai-auto")
+      person.origin = "ai-auto";
+    people.push(person);
+  }
+  const source = asRecord(raw.source);
+  return {
+    ok: true,
+    file: { schema: ROSTER_EXPORT_SCHEMA, version: ROSTER_EXPORT_VERSION, exportedAt: trimString(raw.exportedAt), source: { characterName: trimString(source.characterName) }, people }
+  };
+}
+var nameKey = (value) => value.normalize("NFKC").trim().toLocaleLowerCase();
+function planRosterImport(file, target) {
+  const claimed = new Set;
+  const byEntry = new Map;
+  for (const row of target.roster)
+    if (row.kind !== "custom" && row.worldBookId && row.entryId)
+      byEntry.set(`${row.worldBookId}\x00${row.entryId}`, row);
+  const byName = new Map;
+  for (const row of [...target.roster.filter((r) => r.kind !== "custom"), ...target.roster.filter((r) => r.kind === "custom")]) {
+    const key = nameKey(row.title);
+    if (key)
+      byName.set(key, [...byName.get(key) ?? [], row]);
+  }
+  return file.people.map((person, index) => {
+    let row;
+    let matchedBy;
+    if (person.worldBookId && person.entryId) {
+      const hit = byEntry.get(`${person.worldBookId}\x00${person.entryId}`);
+      if (hit && !claimed.has(hit.promptKey)) {
+        row = hit;
+        matchedBy = "entry";
+      }
+    }
+    if (!row) {
+      row = (byName.get(nameKey(person.title)) ?? []).find((r) => !claimed.has(r.promptKey));
+      if (row)
+        matchedBy = "name";
+    }
+    if (!row)
+      return { index, title: person.title, action: "create", replacesForms: false };
+    claimed.add(row.promptKey);
+    return {
+      index,
+      title: person.title,
+      action: "match",
+      target: { promptKey: row.promptKey, kind: row.kind, memberKey: row.memberKey, selectionId: row.selectionId, title: row.title },
+      matchedBy,
+      replacesForms: !!person.forms && hasStoredForms(target.document.characterPrompt, row.promptKey)
+    };
+  });
+}
+var setList = (list, id, present) => {
+  const next = (list ?? []).filter((x) => x !== id);
+  return present ? [...next, id] : next;
+};
+var hasOwnKeys = (person) => person.recognitionKeys.length > 0 && (person.kind === "custom" || !!person.customLorebookKeys);
+function loreKeysFor(person) {
+  if (person.customLorebookKeys)
+    return jsonClone(person.customLorebookKeys);
+  return hasOwnKeys(person) ? replaceRecognitionKeys(person.recognitionKeys) : undefined;
+}
+function withPersonData(cp, promptKey, person, loreKeys) {
+  let next = cp;
+  if (person.forms) {
+    const out = { ...next, characterForms: { ...next.characterForms, [promptKey]: normalizeFormCollection(person.forms) } };
+    for (const map of LEGACY_FORM_MAPS) {
+      const current = asRecord(out[map]);
+      if (hasOwn(current, promptKey)) {
+        const copy = { ...current };
+        delete copy[promptKey];
+        out[map] = copy;
+      }
+    }
+    next = out;
+  }
+  if (person.seed)
+    next = { ...next, seedSettings: { ...next.seedSettings, [promptKey]: { ...person.seed } } };
+  const keys = loreKeys ? loreKeysFor(person) : undefined;
+  if (keys)
+    next = { ...next, customLorebookKeys: { ...next.customLorebookKeys, [promptKey]: keys } };
+  return next;
+}
+function applyRosterImport(document2, roster, file) {
+  const steps = planRosterImport(file, { roster, document: document2 });
+  let cp = {
+    ...document2.characterPrompt,
+    selectedLorebooks: { ...document2.characterPrompt.selectedLorebooks },
+    workspaceDisabledLorebooks: { ...document2.characterPrompt.workspaceDisabledLorebooks }
+  };
+  let customs = [...document2.customCharacters];
+  const summary = { matched: 0, created: 0, replacedForms: 0, people: [] };
+  for (const step of steps) {
+    const person = file.people[step.index];
+    const existingCustom = step.target?.kind === "custom" ? customs.find((c) => c.id === step.target.selectionId) : undefined;
+    if (step.target && step.target.kind !== "custom") {
+      const { memberKey, selectionId, promptKey } = step.target;
+      cp.selectedLorebooks[memberKey] = setList(cp.selectedLorebooks[memberKey], selectionId, true);
+      cp.workspaceDisabledLorebooks[memberKey] = setList(cp.workspaceDisabledLorebooks[memberKey], selectionId, !person.active);
+      cp = withPersonData(cp, promptKey, person, true);
+      summary.matched += 1;
+      if (step.replacesForms)
+        summary.replacedForms += 1;
+      summary.people.push({ title: person.title, action: "match", promptKey });
+      continue;
+    }
+    if (existingCustom) {
+      const { rosterRegistered: _r, workspaceEnabled: _w, ...rest } = existingCustom;
+      const keys = hasOwnKeys(person) ? { recognitionKeys: [...person.recognitionKeys] } : {};
+      customs = customs.map((c) => c.id === existingCustom.id ? { ...rest, ...keys, ...person.active ? {} : { workspaceEnabled: false } } : c);
+      cp = withPersonData(cp, existingCustom.id, person, false);
+      summary.matched += 1;
+      if (step.replacesForms)
+        summary.replacedForms += 1;
+      summary.people.push({ title: person.title, action: "match", promptKey: existingCustom.id });
+      continue;
+    }
+    const created = createCustomCharacter({ title: person.title, recognitionKeys: person.recognitionKeys.length ? person.recognitionKeys : [person.title], appearanceDescription: person.appearanceDescription }, new Set(customs.map((c) => c.id)));
+    customs = [...customs, { ...created, ...person.active ? {} : { workspaceEnabled: false }, ...person.origin === "ai-auto" ? { origin: "ai-auto" } : {} }];
+    cp = withPersonData(cp, created.id, person, false);
+    summary.created += 1;
+    summary.people.push({ title: person.title, action: "create", promptKey: created.id });
+  }
+  return { document: { ...document2, characterPrompt: cp, customCharacters: customs }, summary };
+}
 // src/backend/rpc/errors.ts
 class RpcFailure extends Error {
   error;
@@ -16442,6 +16654,7 @@ function createGenerationBatchExecutor(e, t, r, n, a) {
                 throw new hs("GPT_IMAGE_TEXT_ONLY", "이미지 모델 설정과 편집 원본을 확인해 주세요.");
               const z = Txe_932(R, { gptImage: n, nanoBanana: a }), D = O ? "" : x.seed, $ = !O && x.seedFixed, M = O && m.gptRevisionSize || v, L = M ? { ...S.promptPlan, sizeId: M.id, width: M.width, height: M.height } : S.promptPlan, K = S.createNovelAIConfig(D), N = M ? { ...K, ...O ? { seed: "" } : {}, width: M.width, height: M.height } : K, H = _ === "comfy-ui" ? resolveComfyWorkflowProfile(m.comfyUI?.workflowProfileId) : null;
               let B = m.references?.(S.actors, undefined, L.artistId) ?? [];
+              const inlayCastRefs = _ === "comfy-ui" ? m.castReferences?.(S.actors) ?? [] : [];
               O && !S.actors.length && (B = B.filter((ve) => ve.role === "artist"));
               const X = _ === "comfy-ui" ? B[0] : undefined, F = X?.role !== "character" ? X : undefined, U = X?.role === "character" ? X : undefined, Q = _ === "novelai" && m.novelAIImageToImage ? {
                 image: await m.novelAIImageToImage(),
@@ -16516,6 +16729,7 @@ function createGenerationBatchExecutor(e, t, r, n, a) {
                       profile: H,
                       outfitReference: re,
                       characterReference: Y,
+                      ...inlayCastRefs.length ? { castReferences: inlayCastRefs } : {},
                       completionTimeoutMs: m.comfyUI?.completionTimeoutMs
                     }
                   } : {}
@@ -30877,9 +31091,10 @@ function Mbt(e = amEnv.now, t = {}) {
     }
   };
 }
+var INLAY_LLM_RETRY_DELAYS_MS = [5000, 15000, 30000, 60000];
 function Tbt(e, t) {
-  const r = e.httpStatus || e.status, n = r === 429 || r === 503 ? Math.min(30000, 1000 * 2 ** Math.min(t, 5)) : 100;
-  return Math.max(n, J$(e, t + 1), Number.isFinite(e.retryAfterMs) ? Math.max(0, e.retryAfterMs) : 0);
+  const n = INLAY_LLM_RETRY_DELAYS_MS[Math.min(Math.max(0, t), INLAY_LLM_RETRY_DELAYS_MS.length - 1)];
+  return Math.max(n, J$(e, t + 1), Number.isFinite(e.retryAfterMs) ? Math.min(60000, Math.max(0, e.retryAfterMs)) : 0);
 }
 async function Dbt(e, t, r, n, a) {
   let o = 0;
@@ -30893,7 +31108,7 @@ async function Dbt(e, t, r, n, a) {
       const c = s, l = c?.httpStatus || c?.status || 0;
       if (o = l === 429 || l === 503 ? o + 1 : 0, c?.name === "AbortError")
         throw s;
-      if (i >= t || !Y$(s))
+      if (i >= Math.min(t, INLAY_LLM_RETRY_DELAYS_MS.length) || !(Y$(s) || s instanceof TypeError))
         throw new Ol(`${e}: ${s instanceof Error ? s.message : String(s)}`, e, { cause: s });
       try {
         a?.(i + 2, s);
@@ -30903,7 +31118,7 @@ async function Dbt(e, t, r, n, a) {
           clearTimeout(p), u(r?.reason);
         }, p = setTimeout(() => {
           r?.removeEventListener("abort", m), d();
-        }, Tbt(c ?? {}, Math.max(0, o - 1)));
+        }, Tbt(c ?? {}, i));
         r?.addEventListener("abort", m, { once: true }), r?.aborted && m();
       });
     }
@@ -31603,6 +31818,7 @@ function createV5Orchestrator(e, t, r, n = Object.freeze({ build: buildV5Execute
             ...A,
             ...Te ? { onEvent: (se) => d.onEvent?.({ ...se, analysisComplete: false }) } : {},
             references: (se, me, ne) => d.references?.(at.get(se)?.actors ?? se, at.get(se)?.selectedName, ne) ?? [],
+            castReferences: (se) => d.castReferences?.(at.get(se)?.actors ?? se) ?? [],
             ...d.persistGeneratedImage ? {
               persistGeneratedImage: async (se, me, ne, Ae) => {
                 ye(se), await d.persistGeneratedImage(se, Te ? d.analyzerInput.context.candidateSlots.findIndex((ee) => ee.slot_number === We[me].graph.slotNumber) : me, Te?.totalCount ?? ne, Ae);
@@ -32361,6 +32577,31 @@ function buildAnalyzerContextInputs(e) {
     references: (j, A, C) => {
       const _ = { ...e.config, characterPrompt: c().characterPrompt }, R = jxe_932(p, b, A, _, fr(e.source?.id), dT(_, e.source, r), j, r, e.activePersona?.imageAsset), O = S.find((D) => D.id === C), z = rn_932(_.runtime.generationProvider) ? Ixe_932(fr(e.source?.id), k) : yW_932(_.novelai, O);
       return [...R, ...z];
+    },
+    castReferences: (j) => {
+      const A = c(), C = fr(e.source?.id), _ = dT(A, e.source, r), R = e.activePersona?.imageAsset, O = new Map;
+      for (const z of kO_932(A, C, _, j, r, R)) {
+        const D = `${z.participantType}:${z.identityKey}`, $ = O.get(D);
+        (!$ || !$.reference && z.reference) && O.set(D, z);
+      }
+      return [...O.values()].flatMap((z) => {
+        const D = j[z.position], $ = { gender: z.gender, participantType: z.participantType, actorId: D?.actorId };
+        if (z.reference)
+          return [{ ...$, reference: z.reference, identityOnly: false }];
+        const M = _[z.identityKey];
+        if (!D || !M)
+          return [];
+        const L = fr(D.selectedFormId) || M.defaultFormId, K = [...M.forms.filter((N) => N.id === L), ...M.forms.filter((N) => N.id !== L)];
+        for (const N of K)
+          for (const H of N.outfits ?? []) {
+            if (N.id === L && H.id === fr(D.selectedOutfitId))
+              continue;
+            const B = kO_932(A, C, _, [{ ...D, selectedFormId: N.id, selectedOutfitId: H.id }], r, R)[0];
+            if (B?.reference)
+              return [{ ...$, reference: B.reference, identityOnly: true }];
+          }
+        return [];
+      });
     },
     seedSetting: (j) => sxt(c(), j),
     visualContinuity: buildVisualContinuityContext(e.continuity, e.chatKey, o, t.map((j) => j.key), i ? [i] : [], dT(c(), e.source, r)),
@@ -48577,7 +48818,7 @@ function customIdOf(item) {
     return item.memberKey.slice(VIRTUAL_MEMBER_PREFIX.length) || item.selectionId;
   return null;
 }
-var setList = (list, id, present) => {
+var setList2 = (list, id, present) => {
   const next = (list ?? []).filter((x) => x !== id);
   return present ? [...next, id] : next;
 };
@@ -48588,9 +48829,9 @@ async function setRosterRegistered(services, characterId, items, registered) {
     for (const item of items) {
       if (customIdOf(item))
         continue;
-      cp.selectedLorebooks[item.memberKey] = setList(cp.selectedLorebooks[item.memberKey], item.selectionId, registered);
+      cp.selectedLorebooks[item.memberKey] = setList2(cp.selectedLorebooks[item.memberKey], item.selectionId, registered);
       if (!registered)
-        cp.workspaceDisabledLorebooks[item.memberKey] = setList(cp.workspaceDisabledLorebooks[item.memberKey], item.selectionId, false);
+        cp.workspaceDisabledLorebooks[item.memberKey] = setList2(cp.workspaceDisabledLorebooks[item.memberKey], item.selectionId, false);
     }
     const customCharacters = customIds.length ? setCustomRegistered(doc.customCharacters, customIds, registered) : doc.customCharacters;
     return { ...doc, characterPrompt: cp, customCharacters };
@@ -48606,7 +48847,7 @@ async function setRosterActive(services, characterId, items, active) {
       const registered = (cp.selectedLorebooks[item.memberKey] ?? []).includes(item.selectionId);
       if (!active && !registered)
         continue;
-      cp.workspaceDisabledLorebooks[item.memberKey] = setList(cp.workspaceDisabledLorebooks[item.memberKey], item.selectionId, !active);
+      cp.workspaceDisabledLorebooks[item.memberKey] = setList2(cp.workspaceDisabledLorebooks[item.memberKey], item.selectionId, !active);
     }
     const customCharacters = customIds.length ? setCustomWorkspaceEnabled(doc.customCharacters, customIds, active, false) : doc.customCharacters;
     return { ...doc, characterPrompt: cp, customCharacters };
@@ -48619,7 +48860,7 @@ async function setSourceConnected(services, characterId, worldBookId, connected)
   await services.storage.updateCharacterDocument(characterId, (doc) => {
     const modules = { ...doc.characterPrompt.activeModules };
     const base = Object.hasOwn(modules, characterId) ? modules[characterId] ?? [] : attached;
-    modules[characterId] = setList(base, worldBookId, connected);
+    modules[characterId] = setList2(base, worldBookId, connected);
     return { ...doc, characterPrompt: { ...doc.characterPrompt, activeModules: modules } };
   }, { reason: "roster-source" });
   services.sources.invalidate(characterId);
@@ -48632,6 +48873,19 @@ async function setRecognitionKeys(services, characterId, promptKey, keys) {
     return;
   }
   await mutateAmConfig(services, characterId, (config) => amFn("Hce")(config, { id: characterId }, promptKey, keys), { reason: "recognition-keys" });
+}
+async function importRoster(services, characterId, input) {
+  const parsed = parseRosterExport(input);
+  if (!parsed.ok)
+    fail2("bad-request", parsed.error, { detailCode: "ROSTER_IMPORT_INVALID" });
+  const { roster } = await loadWorkspaceSnapshot(services, characterId, { reload: true });
+  let summary = null;
+  await services.storage.updateCharacterDocument(characterId, (doc) => {
+    const result = applyRosterImport(doc, roster, parsed.file);
+    summary = result.summary;
+    return result.document;
+  }, { reason: "roster-import" });
+  return summary;
 }
 function stripFlags(c) {
   return { id: c.id, title: c.title, recognitionKeys: [...c.recognitionKeys], appearanceDescription: c.appearanceDescription, ...c.origin === "ai-auto" ? { origin: "ai-auto" } : {} };
@@ -52175,6 +52429,97 @@ function atelierServiceOf(s) {
   return service;
 }
 
+// src/backend/services/card-names.ts
+function alternateCharacterName(extensions) {
+  return str3(asRecord3(extensions).alternate_character_name);
+}
+function plainCardName(name) {
+  const head = str3(name).split(/[|([{<]/u)[0].trim();
+  return head.length >= 2 ? head : "";
+}
+
+// src/backend/pipeline/group-cast.ts
+var norm4 = (value) => value.toLocaleLowerCase().replace(/\s+/g, " ").trim();
+function memberForms(character) {
+  const plain = plainCardName(character.name);
+  const first = plain.split(" ")[0] ?? "";
+  return new Set([character.name, plain, first.length >= 3 ? first : "", alternateCharacterName(character.extensions)].map(norm4).filter((f) => f.length >= 2));
+}
+function memberOf(title, forms) {
+  const whole = norm4(title);
+  const tiers = [[whole], [norm4(plainCardName(title))], whole.split(/[\\/|,;:()[\]{}<>]+/g).map((p) => p.trim())];
+  for (const names of tiers) {
+    const wanted = names.filter((n) => n.length >= 2);
+    if (!wanted.length)
+      continue;
+    const ids = new Set(forms.filter((f) => wanted.some((n) => f.forms.has(n))).map((f) => f.id));
+    if (ids.size === 1)
+      return [...ids][0];
+    if (ids.size > 1)
+      return "";
+  }
+  return "";
+}
+function dedupeGroupCast(members) {
+  const customCharacters = members.flatMap((m) => m.document.customCharacters);
+  if (members.length < 2)
+    return { sources: members.map((m) => m.source), customCharacters, dropped: [] };
+  const rosterMap = (pick, memberKey) => {
+    for (const m of members) {
+      const map = pick(m.document) ?? {};
+      if (Object.prototype.hasOwnProperty.call(map, memberKey))
+        return new Set(map[memberKey] ?? []);
+    }
+    return new Set;
+  };
+  const activeLore = (lore, selected, disabled) => {
+    const registered = lore.runtimeSelected === true || selected.has(lore.id) || selected.has(lore.selectionId);
+    return registered && !(disabled.has(lore.id) || disabled.has(lore.selectionId));
+  };
+  const forms = members.map((m) => ({ id: m.id, forms: memberForms(m.character) }));
+  const people = [];
+  for (const m of members) {
+    for (const member of m.source.members) {
+      const selected = rosterMap((d) => d.characterPrompt.selectedLorebooks, member.key);
+      const disabled = rosterMap((d) => d.characterPrompt.workspaceDisabledLorebooks, member.key);
+      for (const lore of member.lorebooks) {
+        if (!activeLore(lore, selected, disabled))
+          continue;
+        const memberId = memberOf(lore.title, forms);
+        if (memberId)
+          people.push({ cardId: m.id, title: lore.title, memberId, drop: { lore: { memberKey: member.key, id: lore.id } } });
+      }
+    }
+  }
+  for (const m of members)
+    for (const custom of m.document.customCharacters) {
+      if (!customCharacterRosterState(custom).workspaceEnabled)
+        continue;
+      const memberId = memberOf(custom.title, forms);
+      if (memberId)
+        people.push({ cardId: m.id, title: custom.title, memberId, drop: { custom: custom.id } });
+    }
+  const dropped = [];
+  for (const { id } of forms) {
+    const copies = people.filter((p) => p.memberId === id);
+    if (copies.length < 2)
+      continue;
+    const own = copies.filter((p) => p.cardId === id);
+    const keep = new Set(own.length ? own : copies.slice(0, 1));
+    dropped.push(...copies.filter((p) => !keep.has(p)));
+  }
+  if (!dropped.length)
+    return { sources: members.map((m) => m.source), customCharacters, dropped: [] };
+  const goneLore = new Set(dropped.flatMap((p) => ("lore" in p.drop) ? [`${p.drop.lore.memberKey}\x00${p.drop.lore.id}`] : []));
+  const goneCustom = new Set(dropped.flatMap((p) => ("custom" in p.drop) ? [p.drop.custom] : []));
+  const sources = members.map((m) => m.source.members.some((member) => member.lorebooks.some((l) => goneLore.has(`${member.key}\x00${l.id}`))) ? { ...m.source, members: m.source.members.map((member) => ({ ...member, lorebooks: member.lorebooks.filter((l) => !goneLore.has(`${member.key}\x00${l.id}`)) })) } : m.source);
+  return {
+    sources,
+    customCharacters: customCharacters.filter((c) => !goneCustom.has(c.id)),
+    dropped: dropped.map((p) => ({ cardId: p.cardId, title: p.title, memberId: p.memberId }))
+  };
+}
+
 // src/engine/text/json.ts
 var AnalyzerClientErrorClass = AnalyzerClientError;
 function parseLenientJson2(raw) {
@@ -52200,7 +52545,7 @@ function omitsTemperature(model, provider = "") {
     return true;
   if (/anthropic|claude|google|gemini|vertex/i.test(provider))
     return false;
-  return /(?:^|\/)gpt-oss(?::|[-.]|$)/.test(full) || !/^gpt-6(?:\.1-terra|-(?:sol|luna))(?:$|-)/.test(m) && /^(?:o[134](?:[-.]|$)|gpt-5(?:-mini|-nano|-pro)?(?:$|-20)|gpt-6(?:[-.]|$))/.test(m) || /^gemini-(?:3|2\.5-pro)(?:[.-]|$)/.test(m) || /^glm-5\.3(?:[-:]|$)/.test(m);
+  return /(?:^|\/)gpt-oss(?::|[-.]|$)/.test(full) || !/^gpt-6(?:\.1-terra|-(?:sol|luna))(?:$|-)/.test(m) && /^(?:o[134](?:[-.]|$)|gpt-5(?:\.(?!1(?:$|\D))\d+)?(?:-mini|-nano|-pro)?(?:$|-20)|gpt-6(?:[-.]|$))/.test(m) || /^gemini-(?:3|2\.5-pro)(?:[.-]|$)/.test(m) || /^glm-5\.3(?:[-:]|$)/.test(m);
 }
 function reasoningDto(reasoning) {
   if (reasoning.mode === "off")
@@ -52781,6 +53126,43 @@ function createLlmService(deps) {
       }
     }
   }
+  const ANALYSIS_FALLBACK_PATH = "config/analysis-fallback.json";
+  const FALLBACK_CODES = ["ANALYZER_HTTP", "ANALYZER_NETWORK", "ANALYZER_TIMEOUT", "ANALYZER_PROVIDER_INTERRUPTED", "ANALYZER_EMPTY_RESPONSE"];
+  async function readAnalysisFallbacks() {
+    try {
+      const j = JSON.parse(String(await host.userStorage.read(ANALYSIS_FALLBACK_PATH, userId)));
+      if (!j || j.enabled === false)
+        return [];
+      const list = Array.isArray(j.fallbacks) ? j.fallbacks : [j];
+      return list.filter((f) => f && f.enabled !== false && typeof f.connectionId === "string" && f.connectionId.trim()).map((f) => ({ connectionId: f.connectionId.trim(), model: typeof f.model === "string" ? f.model.trim() : "" }));
+    } catch {}
+    return [];
+  }
+  async function runWithFallback(request, options, defaultRetries) {
+    try {
+      return await run(request, options, defaultRetries);
+    } catch (error) {
+      if (isAbortLike(error) || options.signal?.aborted || !(error instanceof AnalyzerClientErrorClass) || !FALLBACK_CODES.includes(error.code))
+        throw error;
+      const fallbacks = await readAnalysisFallbacks();
+      let last = error;
+      for (const [i, fb] of fallbacks.entries()) {
+        const label = `fallback ${i + 1}/${fallbacks.length}${fb.model ? " (" + fb.model + ")" : ""}`;
+        log("warn", `${request.purpose}: ${i === 0 ? "main connection" : "previous fallback"} failed (${last.code ?? "error"}${last.httpStatus ? " " + last.httpStatus : ""}); trying ${label}.`);
+        try {
+          const result = await run({ ...request, settings: { ...request.settings ?? {}, connectionId: fb.connectionId, model: fb.model } }, options, defaultRetries);
+          log("info", `${request.purpose}: ${label} answered (${Math.round(result.latencyMs / 100) / 10} s).`);
+          return result;
+        } catch (fallbackError) {
+          if (isAbortLike(fallbackError) || options.signal?.aborted)
+            throw fallbackError;
+          log("warn", `${request.purpose}: ${label} failed: ${errorMessage(fallbackError).slice(0, 300)}`);
+          last = fallbackError;
+        }
+      }
+      throw error;
+    }
+  }
   const service = {
     async complete(request, options = {}) {
       try {
@@ -52802,7 +53184,7 @@ function createLlmService(deps) {
           const timeoutMs = Number(o.timeoutMs);
           const maxOutputTokens = Number(o.maxOutputTokens ?? o.maxTokens);
           const partitioned = partitionMessages(o.cachePartition);
-          const result = await run({
+          const result = await runWithFallback({
             purpose: str3(o.purpose) || clientOptions.purpose || "analyzer",
             messages: partitioned?.messages ?? messages.map(toLlmMessage),
             ...partitioned ? { cacheBreakpoints: partitioned.cacheBreakpoints, flatMessages: messages.map(toLlmMessage), cachePartition: o.cachePartition } : {},
@@ -58330,14 +58712,18 @@ function nativeDetectorsFor(characterId, name, document2, memberIds = [character
 }
 async function speakingCharacterId(services, chat, message) {
   const members = chat.groupCharacterIds.length ? chat.groupCharacterIds : [chat.characterId];
-  if (members.length > 1 && message?.name) {
+  const speaker = message?.name?.trim() ?? "";
+  if (members.length > 1 && speaker) {
+    const infos = [];
     for (const id of members) {
       try {
         const info = await services.sources.getCharacter(id);
-        if (info.name.trim() && info.name.trim() === message.name.trim())
-          return id;
+        infos.push({ id, name: info.name.trim(), displayName: alternateCharacterName(info.extensions) });
       } catch {}
     }
+    const hit = infos.find((i) => i.name === speaker) ?? infos.find((i) => i.displayName === speaker);
+    if (hit)
+      return hit.id;
   }
   return chat.characterId || members[0] || "";
 }
@@ -58406,16 +58792,20 @@ async function generateOnce(deps, req, forms) {
     docs.set(id, await services.storage.loadCharacterDocument(id));
   const primaryDoc = docs.get(primaryId) ?? null;
   const character = await services.sources.getCharacter(primaryId);
-  const rawSources = [];
+  const castMembers = [];
   for (const id of memberIds)
-    rawSources.push(await services.sources.buildSource(id, docs.get(id), { chatId: req.chatId }));
+    castMembers.push({ id, character: await services.sources.getCharacter(id), source: await services.sources.buildSource(id, docs.get(id), { chatId: req.chatId }), document: docs.get(id) });
+  const cast = dedupeGroupCast(castMembers);
+  if (cast.dropped.length)
+    services.log.append("debug", "pipeline", `Group chat: ${cast.dropped.length} roster copies of group members left out of the cast.`, { dropped: cast.dropped });
+  const rawSources = cast.sources;
   const primarySource = rawSources[0];
   const seenMembers = new Set;
   const source = {
     ...primarySource,
     members: rawSources.flatMap((s) => s.members).filter((m) => seenMembers.has(m.key) ? false : (seenMembers.add(m.key), true))
   };
-  const customCharacters = [...docs.values()].flatMap((d) => d.customCharacters);
+  const customCharacters = cast.customCharacters;
   let auto = null;
   try {
     auto = await openAutoGeneration(services, deps.getModules, primaryId);
@@ -58440,6 +58830,8 @@ async function generateOnce(deps, req, forms) {
       const cp = mergeCharacterPrompts(rec7(runtime.characterPrompt), otherPrompts);
       runtime.characterPrompt = { ...cp, characterForms: { ...rec7(cp.characterForms), ...generatedForms } };
       runtime.runtime = { ...rec7(runtime.runtime), generationProvider: engineProvider };
+      if (imageTarget.lumiverseProvider === "google_gemini" || imageTarget.lumiverseProvider === "nanogpt")
+        runtime.runtime = { ...rec7(runtime.runtime), comfyuiCharacterReferenceEnabled: true, comfyuiOutfitReferenceEnabled: true };
       runtime.chatImageGenerationSettings = jsonClone(req.settings);
       if (atelier)
         applyAtelierOverlay(runtime, atelier, resolveSourceGenerationSettings2(runtime, primaryId));
@@ -58652,6 +59044,7 @@ async function generateOnce(deps, req, forms) {
       ...formWatch ? { formWatch } : {},
       v5PromptContext: ft.v5PromptContext,
       references: ft.references,
+      castReferences: ft.castReferences,
       seedSetting: req.revision ? () => ({ seed: str6(req.revision.seed), fixed: !!(req.revision.seedFixed && str6(req.revision.seed)) }) : ft.seedSetting,
       previousCharacterStateMap: ft.previousCharacterStateMap,
       previousContinuitySnapshot: getLatestContinuityCheckpointSnapshot2(hr, chatKey, "novelai-v5"),
@@ -61335,6 +61728,22 @@ function createNovelAIAdapter(services, registry) {
     }
   };
 }
+async function prepareCastImages(services, given, signal) {
+  const out = [];
+  for (const raw of Array.isArray(given) ? given : []) {
+    const entry = rec9(raw);
+    const reference = rec9(entry.reference);
+    try {
+      const bytes = toImageBytes(reference.image) ?? await services.imageBytes.getAsset(withCrop(reference), { signal });
+      const gender = str8(entry.gender).toLowerCase();
+      out.push({ ...bytes, label: gender === "male" ? "man" : gender === "female" ? "woman" : "person", ...entry.identityOnly === true ? { identityOnly: true } : {} });
+    } catch (error) {
+      if (signal?.aborted)
+        throw error;
+    }
+  }
+  return out;
+}
 function createComfyAdapter(services, registry) {
   return {
     provider: "comfy-ui",
@@ -61344,8 +61753,11 @@ function createComfyAdapter(services, registry) {
       const signal = request.signal ?? options.signal;
       options.onEvent?.({ type: "stage", provider: "comfy-ui", requestId: "", stage: "connecting" });
       const outfit = toImageBytes(request.outfitReference);
-      const source = outfit ?? toImageBytes(request.characterReference);
+      const characterBytes = toImageBytes(request.characterReference);
+      const source = outfit ?? characterBytes;
       const sceneLayout = readLayout(rec9(request.providerRef).sceneLayout ?? request.sceneLayout);
+      const sources = [outfit, characterBytes].filter((b) => !!b);
+      const castImages = await prepareCastImages(services, request.castReferences, signal);
       const seedText = normalizeSeed(request.seed);
       const result = await generateImage(services, {
         purpose: ctx.purpose,
@@ -61357,6 +61769,8 @@ function createComfyAdapter(services, registry) {
         comfy: {
           ...ctx.comfyuiWorkflowId ? { workflowId: ctx.comfyuiWorkflowId } : {},
           ...source ? { sourceImage: source } : {},
+          ...sources.length ? { sourceImages: sources } : {},
+          ...castImages.length ? { castImages } : {},
           ...sceneLayout ? { sceneLayout } : {}
         },
         ...ctx.connectionId ? { connectionId: ctx.connectionId } : {},
@@ -63144,6 +63558,10 @@ var workspaceHandlers = {
     await setSourceConnected(ctx, requireId2(p.characterId, "characterId"), requireId2(p.worldBookId, "worldBookId"), p.connected === true);
     return loadWorkspaceSnapshot(ctx, p.characterId);
   },
+  "roster.import": async (p, ctx) => {
+    const summary = await importRoster(ctx, requireId2(p.characterId, "characterId"), p.file);
+    return { summary, snapshot: await loadWorkspaceSnapshot(ctx, p.characterId) };
+  },
   "recognitionKeys.set": async (p, ctx) => {
     await setRecognitionKeys(ctx, requireId2(p.characterId, "characterId"), requireId2(p.promptKey, "promptKey"), Array.isArray(p.keys) ? p.keys : []);
     return loadWorkspaceSnapshot(ctx, p.characterId);
@@ -63591,6 +64009,30 @@ function readComfyConfig(metadata, workflowId) {
     return null;
   return config;
 }
+function comfyReferenceWorkflowId(metadata) {
+  const library = asArray2(asRecord3(metadata).comfyui_workflows);
+  for (const entry of library) {
+    const id = str3(entry?.id);
+    if (id && readComfyConfig(metadata, id)?.field_mappings?.some((m) => m.mappedAs === "init_image"))
+      return id;
+  }
+  return "";
+}
+function isComfyUnreachable(error) {
+  const text = error instanceof Error ? `${error.message} ${String(error.cause ?? "")}` : String(error);
+  return /\b50[234]\b|bad gateway|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|fetch failed|unable to connect|connection ?refused|failed to fetch|socket|timed out/iu.test(text);
+}
+var COMFY_MAX_CAST_REFERENCES = 3;
+function comfyCastWorkflow(metadata, count) {
+  const library = asArray2(asRecord3(metadata).comfyui_workflows);
+  for (const entry of library) {
+    const id = str3(entry?.id);
+    const slots = (readComfyConfig(metadata, id)?.field_mappings ?? []).filter((m) => m.mappedAs === "custom" && m.fieldName === "base64_data").map((m) => `${m.nodeId}:base64_data`).sort((x, y) => Number.parseInt(x, 10) - Number.parseInt(y, 10));
+    if (id && slots.length === count)
+      return { id, slots };
+  }
+  return null;
+}
 function comfyWorkflowMaps(metadata, workflowId, field) {
   return readComfyConfig(metadata, workflowId)?.field_mappings?.some((m) => m.mappedAs === field) === true;
 }
@@ -63768,6 +64210,7 @@ function buildComfyParameters(request, config, target, connectionMetadata, seedS
   delete parameters.rawRequestOverride;
   if (workflowId)
     parameters.workflow_id = workflowId;
+  const plainParameters = { ...parameters };
   const workflow = readComfyConfig(connectionMetadata, workflowId);
   const snap = snapProfileSize(workflow, profile);
   const scene = {};
@@ -63877,10 +64320,38 @@ function buildComfyParameters(request, config, target, connectionMetadata, seedS
     if (!config.runtime.comfyuiCharacterReferenceEnabled)
       return { ...scene, parameters, seed, width, height, notes: [] };
   }
+  const seenCast = new Set;
+  const cast = (request.comfy?.castImages ?? []).map((c) => c.data.replace(/^data:[^;,]+;base64,/, "")).filter((d) => d && !seenCast.has(d) && (seenCast.add(d), true)).slice(0, COMFY_MAX_CAST_REFERENCES);
+  const castWorkflow = !snap && cast.length >= 2 ? comfyCastWorkflow(connectionMetadata, cast.length) : null;
+  if (castWorkflow) {
+    const fallbackParameters = { ...parameters };
+    const custom = { ...asRecord3(plainParameters.comfyui_custom_fields) };
+    castWorkflow.slots.forEach((slot, i) => custom[slot] = cast[i]);
+    return {
+      parameters: { ...plainParameters, workflow_id: castWorkflow.id, comfyui_custom_fields: custom },
+      fallbackParameters,
+      seed,
+      width,
+      height,
+      notes: [`ComfyUI: ${cast.length} character references sent as one sheet through workflow ${castWorkflow.id}.`]
+    };
+  }
   const source = request.comfy?.sourceImage;
   if (source) {
     if (!comfyWorkflowMaps(connectionMetadata, workflowId, "init_image")) {
-      fail2("unsupported", "Reference images need a ComfyUI workflow with an init_image mapping.", { detailCode: "COMFYUI_INIT_IMAGE_UNMAPPED" });
+      const referenceWorkflowId = comfyReferenceWorkflowId(connectionMetadata);
+      if (referenceWorkflowId) {
+        const fallbackParameters = { ...parameters };
+        return {
+          parameters: { ...plainParameters, workflow_id: referenceWorkflowId, resolvedSourceImages: [{ data: source.data.replace(/^data:[^;,]+;base64,/, ""), mimeType: source.mimeType }], resolvedReferenceImages: [] },
+          fallbackParameters,
+          seed,
+          width,
+          height,
+          notes: [`ComfyUI: reference image sent through workflow ${referenceWorkflowId}.`]
+        };
+      }
+      return { ...scene, parameters, seed, width, height, notes: ["ComfyUI workflow has no init_image mapping; reference image skipped."] };
     }
     const denoise = clampNum(request.comfy?.denoise, 0, 1, 0.6);
     parameters.resolvedSourceImages = [{ data: source.data.replace(/^data:[^;,]+;base64,/, ""), mimeType: source.mimeType }];
@@ -63891,6 +64362,268 @@ function buildComfyParameters(request, config, target, connectionMetadata, seedS
     parameters.comfyui_field_values = { ...asRecord3(parameters.comfyui_field_values), denoise };
   }
   return { ...scene, parameters, seed, width, height, notes: [] };
+}
+var GEMINI_ASPECT_RATIOS = Object.freeze(["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"]);
+function nearestGeminiAspectRatio(width, height) {
+  const target = Math.log(width / height);
+  let best = "1:1";
+  let bestDiff = Infinity;
+  for (const id of GEMINI_ASPECT_RATIOS) {
+    const [w, h] = id.split(":").map(Number);
+    const diff = Math.abs(Math.log(w / h) - target);
+    if (diff < bestDiff) {
+      best = id;
+      bestDiff = diff;
+    }
+  }
+  return best;
+}
+function buildGeminiParameters(request, seedSource = randomSeed3) {
+  const width = clampInt2(request.width, 64, 4096, 832);
+  const height = clampInt2(request.height, 64, 4096, 1216);
+  const seed = parseSeed(request.seed) ?? seedSource();
+  const parameters = { aspectRatio: nearestGeminiAspectRatio(width, height) };
+  const given = request.comfy?.sourceImages?.length ? request.comfy.sourceImages : request.comfy?.sourceImage ? [request.comfy.sourceImage] : [];
+  const seen = new Set;
+  const sources = given.map((s) => ({ data: s.data.replace(/^data:[^;,]+;base64,/, ""), mimeType: s.mimeType })).filter((s) => s.data && !seen.has(s.data) && (seen.add(s.data), true)).slice(0, GEMINI_MAX_REFERENCES);
+  if (sources.length)
+    parameters.resolvedSourceImages = sources;
+  return { parameters, seed, width, height, notes: [] };
+}
+var NANOGPT_ASPECT_RATIOS = Object.freeze(["1:1", "1:2", "2:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "9:21", "21:9"]);
+function nearestRatio(width, height, ratios) {
+  const target = Math.log(width / height);
+  let best = "1:1";
+  let bestDiff = Infinity;
+  for (const id of ratios) {
+    const [w, h] = id.split(":").map(Number);
+    const diff = Math.abs(Math.log(w / h) - target);
+    if (diff < bestDiff) {
+      best = id;
+      bestDiff = diff;
+    }
+  }
+  return best;
+}
+function isNanoGPTAnimaModel(model) {
+  return str3(model).toLowerCase().startsWith("anima/");
+}
+function built0Model(request, target) {
+  return str3(request.model) || str3(target.model);
+}
+var DEFAULT_NANOGPT_OPTIONS = Object.freeze({ noReferenceModel: "anima/text-to-image", restyle: true, restyleStrength: 0.7, restyleSceneStrength: 0.7 });
+var NANOGPT_ANIMA_EXTRA_NEGATIVE = "weibo username, signature, logo, watermark, text";
+function nanoGPTOptions(defaults) {
+  const d = asRecord3(defaults);
+  const strength = Number(d.inlayRestyleStrength);
+  const scene = Number(d.inlayRestyleSceneStrength);
+  return {
+    noReferenceModel: str3(d.inlayNoReferenceModel) || DEFAULT_NANOGPT_OPTIONS.noReferenceModel,
+    restyle: d.inlayAnimaRestyle === undefined || d.inlayAnimaRestyle === null || d.inlayAnimaRestyle === "" ? DEFAULT_NANOGPT_OPTIONS.restyle : d.inlayAnimaRestyle === true || d.inlayAnimaRestyle === "true",
+    restyleStrength: Number.isFinite(strength) && strength > 0 && strength <= 1 ? strength : DEFAULT_NANOGPT_OPTIONS.restyleStrength,
+    restyleSceneStrength: Number.isFinite(scene) && scene > 0 && scene <= 1 ? scene : DEFAULT_NANOGPT_OPTIONS.restyleSceneStrength
+  };
+}
+function nanoGPTReferencePrompt(prompt, labels = [], identityOnly = []) {
+  const scene = stripRealismWording(geminiPrompt(animaCharacterSentences(prompt)) || prompt);
+  return "Japanese anime illustration: soft cel shading, thin clean lineart, bright watercolor colors, large expressive anime eyes, simple anime faces. " + "Not manhwa, not webtoon, not semi-realistic, not realistic. " + "Take only the identity from the reference images (face, hair color, hairstyle, eye color, tattoos, outfit and accessories), not their rendering style. " + nanoGPTImageLabels(labels, identityOnly) + `Scene: ${scene}`;
+}
+function nanoGPTImageLabels(labels, identityOnly = []) {
+  const seen = {};
+  const ordinal = ["", "second ", "third ", "fourth "];
+  const names = labels.map((label) => {
+    const n = seen[label] = (seen[label] ?? 0) + 1;
+    return `the ${ordinal[n - 1] ?? ""}${label}`;
+  });
+  const parts = names.map((name, i) => `image ${i + 1} is ${name}`);
+  const own = labels.length >= 2 ? `Reference ${parts.join(", ")}; each person takes their identity only from their own image, never from another's. ` : "";
+  const loose = names.filter((_, i) => identityOnly[i]).map((name) => {
+    const i = names.indexOf(name);
+    return `For ${name} (image ${i + 1}) use the image for face, hair and identity only; ignore the clothes in it, ${name}'s outfit is the one described in the text. `;
+  });
+  return own + loose.join("");
+}
+var NANOGPT_MAX_REFERENCES = 10;
+function animaCharacterGenders(prompt) {
+  return prompt.split(/\n\s*\n/u).slice(1).map((block) => {
+    const first = block.trim().split(/[,\n]/u)[0].trim().toLowerCase();
+    return /^(?:male|1boy|boy|man)$/u.test(first) ? "man" : /^(?:female|1girl|girl|woman)$/u.test(first) ? "woman" : "person";
+  });
+}
+function animaCharacterSentences(prompt) {
+  const blocks = prompt.split(/\n\s*\n/u);
+  if (blocks.length < 3)
+    return prompt;
+  const genders = animaCharacterGenders(prompt);
+  const seen = {};
+  const ordinal = ["", "second ", "third ", "fourth "];
+  const people = blocks.slice(1).map((block, i) => {
+    const g = genders[i];
+    const n = seen[g] = (seen[g] ?? 0) + 1;
+    const label = `The ${ordinal[n - 1] ?? ""}${g}`;
+    const [tagLine = "", ...rest] = block.trim().split(`
+`);
+    const tags = tagLine.split(",").map((t) => t.trim()).filter(Boolean);
+    if (tags.length && /^(?:male|female|other)$/iu.test(tags[0]))
+      tags.shift();
+    const action = rest.join(" ").trim();
+    return `${label}: ${tags.join(", ")}.${action ? ` ${action}` : ""}`;
+  });
+  const men = genders.filter((g) => g === "man").length;
+  const women = genders.filter((g) => g === "woman").length;
+  const count = [men ? `${men} ${men > 1 ? "men" : "man"}` : "", women ? `${women} ${women > 1 ? "women" : "woman"}` : ""].filter(Boolean).join(" and ");
+  return `${blocks[0].trim()}
+
+${people.join(`
+
+`)}
+
+Only ${count || `${people.length} people`} in the picture, nobody else; each keeps only their own hair, clothes, tattoos and accessories.`;
+}
+function animaCastNegative(prompt) {
+  const genders = animaCharacterGenders(prompt);
+  if (!genders.length)
+    return "";
+  const men = genders.filter((g) => g === "man").length;
+  const women = genders.filter((g) => g === "woman").length;
+  return [men <= 1 ? "multiple boys" : "", women <= 1 ? "multiple girls" : "", "extra person", "crowd"].filter(Boolean).join(", ");
+}
+function animaSoftStyle(prompt) {
+  const [header = "", ...rest] = prompt.split(`
+`);
+  const drop = /^(?:bright colors|bright lighting|watercolor|vivid colors|high contrast)$/iu;
+  const tags = header.split(",").map((t) => t.trim()).filter((t) => t && !drop.test(t));
+  if (!tags.some((t) => /^muted colors?$/iu.test(t))) {
+    const at = tags.findIndex((t) => /^soft shading$/iu.test(t));
+    tags.splice(at >= 0 ? at + 1 : tags.length, 0, "muted colors");
+  }
+  return [tags.join(", "), ...rest].join(`
+`);
+}
+function nanoGPTAnimaPrompt(rawPrompt) {
+  return animaWeightedArtists(animaCharacterSentences(animaSoftStyle(comfyPrompt(rawPrompt) || rawPrompt)));
+}
+var ANIMA_DARK_SCENE = /\b(?:night|evening|dark|dim|dimly lit|backstage|nightclub|bar|candlelight|moonlight|midnight)\b/iu;
+var ANIMA_WARM_STYLE = ["soft warm lighting", "natural colors"];
+var ANIMA_COLOUR_NEGATIVE = "monochrome, greyscale, desaturated, washed out, muted colors, pastel colors, pink tint";
+function animaWarmColours(prompt) {
+  const [header = "", ...rest] = prompt.split(`
+`);
+  const tags = header.split(",").map((t) => t.trim()).filter((t) => t && !/^(?:muted colou?rs?|pastel colou?rs?|monochrome|greyscale|grayscale)$/iu.test(t));
+  const add = ANIMA_WARM_STYLE.filter((t) => !tags.includes(t));
+  if (ANIMA_DARK_SCENE.test(prompt)) {
+    add.push(/\b(?:backstage|stage|concert|venue)\b/iu.test(header) ? "warm stage lights" : /\b(?:outdoors|rooftop|street|city)\b/iu.test(header) ? "warm string lights" : "warm lamplight");
+  }
+  const at = tags.findIndex((t) => /^soft shading$/iu.test(t));
+  tags.splice(at >= 0 ? at + 1 : tags.length, 0, ...add);
+  const body = rest.join(`
+`).replace(/\b([Dd])imly lit\b/gu, (_, d) => d === "D" ? "Warmly lit" : "warmly lit").replace(/\b([Dd])im\b/gu, (_, d) => d === "D" ? "Warm-lit" : "warm-lit");
+  return [tags.join(", "), ...rest.length ? [body] : []].join(`
+`);
+}
+var ANIMA_ODD_ANGLE_TAG = /^(?:dutch angle|tilted frame|from below|worm's eye view|fisheye|extreme angle)$/iu;
+var ANIMA_ODD_CAMERA = /low[- ]angle|tilted|dutch|near the floor|angled up|from below|worm/iu;
+var ANIMA_SHOT = /upper body|cowboy shot|portrait|full body|close-up|wide shot/iu;
+var ANIMA_ANATOMY_NEGATIVE = "extra arms, extra legs, twisted torso, distorted perspective";
+function animaCalmFraming(prompt) {
+  const [header = "", ...rest] = prompt.split(`
+`);
+  let tags = header.split(",").map((t) => t.trim()).filter(Boolean);
+  const hadOdd = tags.some((t) => ANIMA_ODD_ANGLE_TAG.test(t));
+  tags = tags.filter((t) => !ANIMA_ODD_ANGLE_TAG.test(t));
+  if ((hadOdd || !tags.some((t) => new RegExp(`^(?:${ANIMA_SHOT.source})$`, "iu").test(t))) && !tags.includes("eye level"))
+    tags.push("eye level");
+  if (!ANIMA_SHOT.test(prompt))
+    tags.push("cowboy shot");
+  if (rest[0]?.trim()) {
+    const [first = "", ...more] = rest[0].split(". ");
+    if (ANIMA_ODD_CAMERA.test(first))
+      rest[0] = ["Eye-level camera, medium shot.", more.join(". ")].filter(Boolean).join(" ");
+  }
+  const body = rest.join(`
+`).replace(/\b([Pp])ivoting (?:sharply )?on (?:one|a|his|her) heel,?\s*/gu, (_, p) => p === "P" ? "Turning, " : "turning, ").replace(/\boff balance\b/gu, "slightly");
+  return [tags.join(", "), ...rest.length ? [body] : []].join(`
+`);
+}
+function comfyAnimaPrompt(rawPrompt) {
+  return animaCalmFraming(animaWarmColours(nanoGPTAnimaPrompt(rawPrompt)));
+}
+function animaWeightedArtists(prompt) {
+  return prompt.replace(/\\\((@(?:[^\\()]|\\\([^)]*\\\))+?):(\d+(?:\.\d+)?)\\\)/g, "($1:$2)");
+}
+var ADULT_GUARD_WORDING = /\b(?:realistic adult (?:body )?proportions|adult facial features|natural (?:adult )?head-to-body ratio|(?:normal|ordinary) human scale|semi-realistic illustration)\b\s*,?\s*/gi;
+function stripAdultGuardWording(text) {
+  return text.replace(ADULT_GUARD_WORDING, "").replace(/,\s*,/g, ",").replace(/[ \t]+,/g, ",").replace(/,[ \t]*$/gm, "").trim();
+}
+var REALISM_WORDING = /\b(?:realistic adult proportions|realistic proportions|adult facial features|natural head-to-body ratio|normal human scale|fully grown adult|photorealistic|semi-realistic|realistic|glowy skin)\b\s*,?\s*/gi;
+function stripRealismWording(text) {
+  return text.replace(REALISM_WORDING, "").replace(/,\s*,/g, ",").replace(/\s+,/g, ",").replace(/,\s*$/gm, "").trim();
+}
+function nanoGPTSizeParameters(model, width, height, seed, negative) {
+  const tier = Math.max(width, height) > 1280 ? "1.5k" : "1k";
+  const override = { resolution: tier, aspect_ratio: nearestRatio(width, height, NANOGPT_ASPECT_RATIOS), seed };
+  if (negative && isNanoGPTAnimaModel(model))
+    override.negative_prompt = negative;
+  return { size: tier, rawRequestOverride: JSON.stringify(override) };
+}
+function buildNanoGPTParameters(request, model, seedSource = randomSeed3, options = DEFAULT_NANOGPT_OPTIONS) {
+  const width = clampInt2(request.width, 64, 4096, 832);
+  const height = clampInt2(request.height, 64, 4096, 1216);
+  const seed = parseSeed(request.seed) ?? seedSource();
+  const castNegative = animaCastNegative(String(request.prompt ?? ""));
+  const negative = [String(request.negativePrompt ?? "").trim(), castNegative, NANOGPT_ANIMA_EXTRA_NEGATIVE].filter(Boolean).join(", ");
+  const sceneCast = animaCharacterGenders(String(request.prompt ?? "")).length;
+  const notes = [];
+  const cast = (request.comfy?.castImages ?? []).slice(0, NANOGPT_MAX_REFERENCES);
+  const given = cast.length ? cast : request.comfy?.sourceImages?.length ? request.comfy.sourceImages : request.comfy?.sourceImage ? [request.comfy.sourceImage] : [];
+  const referenceSent = given.length > 0 && !!model && !isNanoGPTAnimaModel(model);
+  const chosen = referenceSent || isNanoGPTAnimaModel(model) ? model : options.noReferenceModel;
+  if (given.length && !referenceSent)
+    notes.push("NanoGPT Anima: reference image not sent (it would be copied as img2img).");
+  const parameters = nanoGPTSizeParameters(chosen, width, height, seed, negative);
+  const sent = cast.length ? cast : given.slice(0, 1);
+  if (referenceSent)
+    parameters.referenceImages = sent.map((s) => ({ data: s.data.replace(/^data:[^;,]+;base64,/, ""), mimeType: s.mimeType }));
+  const out = { parameters, seed, width, height, notes, model: chosen, referenceSent };
+  if (referenceSent && cast.length) {
+    out.referenceLabels = cast.map((c) => c.label);
+    out.referenceIdentityOnly = cast.map((c) => c.identityOnly === true);
+    notes.push(`NanoGPT: ${cast.length} character reference(s) sent (${out.referenceLabels.join(", ")}).`);
+  }
+  if (referenceSent && options.restyle) {
+    const strength = sceneCast >= 2 ? Math.max(options.restyleStrength, options.restyleSceneStrength) : options.restyleStrength;
+    out.restyle = { model: options.noReferenceModel, parameters: nanoGPTSizeParameters(options.noReferenceModel, width, height, seed, negative), strength };
+    notes.push(`NanoGPT: ${chosen} draws from the reference, then ${options.noReferenceModel} redraws it (strength ${strength}).`);
+  } else if (referenceSent) {
+    notes.push(`NanoGPT: reference sent to ${chosen}.`);
+  }
+  return out;
+}
+var GEMINI_MAX_REFERENCES = 6;
+function geminiPrompt(prompt) {
+  const drop = /^(?:score_\d+(?:_up)?|masterpiece|best quality|high quality|amazing quality|very aesthetic|absurdres|safe|sensitive|\(?@.+)$/iu;
+  const flatBackground = /^(?:white|simple|plain|grey|gray|blank|transparent) background$/iu;
+  let backgroundSwapped = false;
+  return prompt.replace(/\\([()[\]])/gu, "$1").split(",").map((t) => t.trim().replace(/\brealistic adult proportions\b/giu, "adult proportions")).map((t) => {
+    if (!flatBackground.test(t))
+      return t;
+    if (backgroundSwapped)
+      return "";
+    backgroundSwapped = true;
+    return "softly blurred atmospheric painted background with warm light";
+  }).filter((t) => t && !drop.test(t)).join(", ");
+}
+function comfyPrompt(prompt) {
+  const flatBackground = /^(?:white|simple|plain|grey|gray|blank|transparent) background$/iu;
+  let backgroundSwapped = false;
+  return prompt.split(",").map((t) => t.trim()).map((t) => {
+    if (!flatBackground.test(t))
+      return t;
+    if (backgroundSwapped)
+      return "";
+    backgroundSwapped = true;
+    return "blurry background, indoors, soft lighting";
+  }).filter(Boolean).join(", ");
 }
 function isRetryableImageError(error) {
   if (isAbortLike(error))
@@ -64077,19 +64810,26 @@ function createImageService(deps) {
       const config = normalizeConfig(await deps.loadConfig());
       const info = await connection(str3(request.connectionId) || config.image.connectionId);
       const target = targetOf(config, info, request.model);
-      const prompt = String(request.prompt ?? "").trim();
+      const rawPrompt = stripAdultGuardWording(String(request.prompt ?? "").trim());
+      const mixWorkflow = info.provider === "comfyui" && !!snapProfileSize(readComfyConfig(info.metadata, str3(request.comfy?.workflowId) || target.comfyuiWorkflowId), info.defaultParameters);
+      let prompt = isGeminiLumiverseProvider(info.provider) ? geminiPrompt(rawPrompt) || rawPrompt : info.provider === "comfyui" ? mixWorkflow ? rawPrompt : comfyAnimaPrompt(rawPrompt) : isNanoGPTLumiverseProvider(info.provider) ? comfyPrompt(rawPrompt) || rawPrompt : rawPrompt;
       if (!prompt)
         fail2("bad-request", "The image prompt is empty.", { detailCode: "IMAGE_PROMPT_EMPTY" });
-      const built = target.generationProvider === "novelai" ? buildNovelAIParameters(request, config, target, info.defaultParameters, seedSource) : buildComfyParameters(request, config, target, info.metadata, seedSource, info.defaultParameters);
+      const built = target.generationProvider === "novelai" ? buildNovelAIParameters(request, config, target, info.defaultParameters, seedSource) : isGeminiLumiverseProvider(info.provider) ? buildGeminiParameters(request, seedSource) : isNanoGPTLumiverseProvider(info.provider) ? buildNanoGPTParameters(request, built0Model(request, target), seedSource, nanoGPTOptions(info.defaultParameters)) : buildComfyParameters(request, config, target, info.metadata, seedSource, info.defaultParameters);
       for (const note of built.notes)
         log("info", note);
+      const nano = isNanoGPTLumiverseProvider(info.provider) ? built : null;
+      if (nano?.referenceSent)
+        prompt = nanoGPTReferencePrompt(rawPrompt, nano.referenceLabels ?? [], nano.referenceIdentityOnly ?? []);
+      else if (nano && isNanoGPTAnimaModel(str3(nano.model)))
+        prompt = nanoGPTAnimaPrompt(rawPrompt);
       const input = {
         connection_id: target.connectionId,
         prompt: built.scenePrompt ?? prompt,
-        negativePrompt: built.sampling?.effort === "medium" ? "" : String(request.negativePrompt ?? ""),
+        negativePrompt: built.sampling?.effort === "medium" ? "" : info.provider === "comfyui" && !mixWorkflow ? [String(request.negativePrompt ?? "").trim(), animaCastNegative(rawPrompt), NANOGPT_ANIMA_EXTRA_NEGATIVE, ANIMA_COLOUR_NEGATIVE, ANIMA_ANATOMY_NEGATIVE].filter(Boolean).join(", ") : String(request.negativePrompt ?? ""),
         model: built.model ?? target.model,
         parameters: built.parameters,
-        includeDataUrl: request.includeData === true,
+        includeDataUrl: request.includeData === true || !!nano?.restyle,
         ...request.ownerCharacterId ? { owner_character_id: request.ownerCharacterId } : {},
         ...request.ownerChatId ? { owner_chat_id: request.ownerChatId } : {},
         ...userId ? { userId } : {}
@@ -64137,6 +64877,19 @@ function createImageService(deps) {
           throw error;
         }
       };
+      const callWithFallback = async () => {
+        try {
+          return await callOnce();
+        } catch (error) {
+          const fallback = built.fallbackParameters;
+          if (!fallback || signal?.aborted)
+            throw error;
+          built.fallbackParameters = undefined;
+          log("warn", `ComfyUI reference workflow failed (${errorMessage(error)}); retrying without the reference.`);
+          input.parameters = fallback;
+          return await callOnce();
+        }
+      };
       const attemptLoop = async () => {
         let lockWaits = 0;
         let lockWaitedMs = 0;
@@ -64145,7 +64898,7 @@ function createImageService(deps) {
             throw abortError(signal.reason);
           onProgress?.({ label: attempt === 1 ? "Generating image" : `Generating image (retry ${attempt - 1}/${retries})`, labelKo: "이미지 생성 중", ...attempt > 1 ? { retry: { attempt: attempt - 1, total: retries }, retryCount: `${attempt - 1}/${retries}` } : {} });
           try {
-            const result = await callOnce();
+            const result = await callWithFallback();
             if (!str3(result.imageId) && !str3(result.imageDataUrl))
               throw new RpcFailure({ code: "provider-error", message: "The image provider returned no image.", retryable: true, detailCode: "IMAGE_EMPTY_RESULT" });
             return { result, attempts: attempt };
@@ -64165,6 +64918,10 @@ function createImageService(deps) {
             if (attempt > retries || !isRetryableImageError(error)) {
               const base = toRpcError(error);
               const rpc = retries > 0 && attempt > retries ? { code: base.code === "internal" ? "provider-error" : base.code, message: `Image generation failed after ${attempt} attempts: ${base.message}`, detailCode: "IMAGE_REQUEST_RETRY_EXHAUSTED", retryable: false, details: { cause: base } } : { ...base, code: base.code === "internal" ? "provider-error" : base.code, retryable: base.retryable ?? isRetryableImageError(error) };
+              if (info.provider === "comfyui" && isComfyUnreachable(error)) {
+                rpc.message = `ComfyUI du laptop injoignable : allume le PC et lance ComfyUI dans StabilityMatrix. (${rpc.message})`;
+                rpc.detailCode = "COMFYUI_UNREACHABLE";
+              }
               log("error", `Image generation failed (${target.lumiverseProvider}/${target.model}).`, rpc);
               throw new RpcFailure(rpc, { cause: error });
             }
@@ -64177,7 +64934,34 @@ function createImageService(deps) {
           }
         }
       };
-      const { result, attempts } = !queue ? await attemptLoop() : await queue.run(gapMs, attemptLoop, signal, (position, depth) => onProgress?.({ label: "Waiting for the image queue", labelKo: "이미지 생성 대기 중", queue: { position, depth } }));
+      const first = !queue ? await attemptLoop() : await queue.run(gapMs, attemptLoop, signal, (position, depth) => onProgress?.({ label: "Waiting for the image queue", labelKo: "이미지 생성 대기 중", queue: { position, depth } }));
+      const { attempts } = first;
+      let result = first.result;
+      const firstPicture = nano?.restyle ? mimeOfDataUrl(result.imageDataUrl) : null;
+      if (nano?.restyle && firstPicture) {
+        try {
+          onProgress?.({ label: "Restyling with Anima", labelKo: "Anima로 다시 그리는 중" });
+          const second = asRecord3(await raceAbort(host.imageGen.generate({
+            ...input,
+            model: nano.restyle.model,
+            prompt: nanoGPTAnimaPrompt(rawPrompt),
+            parameters: { ...nano.restyle.parameters, referenceImages: [{ data: firstPicture.data, mimeType: firstPicture.mimeType }], strength: nano.restyle.strength },
+            includeDataUrl: request.includeData === true
+          }), signal));
+          if (str3(second.imageId) || str3(second.imageDataUrl)) {
+            const firstId = str3(result.imageId);
+            result = second;
+            if (firstId)
+              host.images.delete(firstId, userId).catch(() => {
+                return;
+              });
+          }
+        } catch (error) {
+          if (signal?.aborted)
+            throw error;
+          log("warn", `NanoGPT Anima restyle failed (${errorMessage(error)}); keeping the reference model's picture.`);
+        }
+      }
       const imageId = str3(result.imageId);
       const data = mimeOfDataUrl(result.imageDataUrl);
       const out = {
@@ -64458,11 +65242,11 @@ function loreRecordsOf(entries, aliases, source) {
     ];
   }).sort((a, b) => b.score - a.score || a.title.localeCompare(b.title));
 }
-function descriptionLore(name, description) {
+function descriptionLore(name, description, extraKeys = []) {
   const content = str3(description);
   if (!content)
     return null;
-  const keys = uniqueTrimmed([name]);
+  const keys = uniqueTrimmed([name, ...extraKeys]);
   return { kind: "character-description", id: CHARACTER_DESCRIPTION_LORE_ID, selectionId: CHARACTER_DESCRIPTION_LORE_ID, title: name, keys, primaryKeys: keys, secondaryKeys: [], selective: false, useRegex: false, content, score: 0, alwaysActive: false, sourceType: "character", sourceName: "" };
 }
 function dedupe(...lists) {
@@ -64765,14 +65549,15 @@ function createSourcesService(deps) {
       const character = await service.getCharacter(characterId);
       const name = displayName(character.name, "Character Chat 1");
       const memberName = displayName(character.name, "Member 1");
-      const aliases = memberAliases({ name: character.name, id: characterId, tags: character.tags });
+      const nickname = alternateCharacterName(character.extensions);
+      const aliases = memberAliases({ name: character.name, nickname, id: characterId, tags: character.tags });
       const books = await service.loadWorldBooks(characterId, document2, options);
       const activeModuleIds = uniqueTrimmed(document2.characterPrompt.activeModules[characterId] ?? []);
       const attached = books.filter((b) => b.scope === "character");
       const modules = books.filter((b) => b.scope !== "character" && activeModuleIds.includes(b.worldBookId));
       const characterLore = loreRecordsOf(attached.flatMap((b) => b.entries), aliases, { sourceType: "character" });
       const moduleLore = modules.flatMap((b) => loreRecordsOf(b.entries, aliases, { sourceType: "module", sourceName: b.name }));
-      const desc = descriptionLore(memberName, character.description);
+      const desc = descriptionLore(memberName, character.description, [plainCardName(memberName), nickname]);
       const seen = new Set;
       const lorebooks = [...characterLore, ...desc ? [desc] : [], ...moduleLore].filter((l) => !(!l.id || seen.has(l.id)) && (seen.add(l.id), true));
       const images = await service.listCharacterImages(characterId, { includeGenerated: true });
