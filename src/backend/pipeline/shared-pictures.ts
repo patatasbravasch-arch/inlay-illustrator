@@ -359,7 +359,7 @@ export function sharePictures(services: BackendServices, engine: EnginePort, get
     // Slots are the gaps between paragraphs: a closing line gives the text one after its last paragraph, and the
     // picture goes there, after the whole moment.
     const content = `${req.text}\n\n${PICTURE_END}`;
-    const view: ChatMessageView = { id: messageId, index: messages.length, role: "assistant", isUser: false, name: character.name, swipeId: 0, swipes: [content], content, extra: {} };
+    const view: ChatMessageView = { id: messageId, index: messages.length, role: "assistant", isUser: false, name: character.name, swipeId: 0, swipes: [content], content, extra: {}, honeRefined: false };
     const all = [...messages, view];
     const document = characterId ? await services.storage.loadCharacterDocument(characterId) : null;
     const built = pictureSlot(messageId, content, characterId ? nativeDetectorsFor(characterId, "", document) : []);

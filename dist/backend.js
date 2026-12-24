@@ -59286,7 +59286,8 @@ function toMessageView(raw, fallbackIndex) {
     swipeId,
     swipes,
     content,
-    extra: raw.extra && typeof raw.extra === "object" && !Array.isArray(raw.extra) ? raw.extra : {}
+    extra: raw.extra && typeof raw.extra === "object" && !Array.isArray(raw.extra) ? raw.extra : {},
+    honeRefined: raw.metadata?.hone_refined === true
   };
 }
 async function loadMessages(host, chatId) {
@@ -59295,6 +59296,10 @@ async function loadMessages(host, chatId) {
     const v = toMessageView(m, i);
     return v ? [v] : [];
   });
+}
+var HONE_LOOKBACK = 3;
+function expectsHone(messages, index) {
+  return messages.slice(0, Math.max(0, index)).filter((m) => m.role === "assistant").slice(-HONE_LOOKBACK).some((m) => m.honeRefined);
 }
 function swipeContent(view, swipeIndex) {
   if (swipeIndex === view.swipeId)
@@ -59387,6 +59392,10 @@ var PUBLISH_MAX_ATTEMPTS = 40;
 var MAX_RETAINED_JOBS = 64;
 var MAX_SETTINGS_SNAPSHOTS = 16;
 var AUTO_RETRY_DELAY_MS = 100;
+var EDITED_RESTARTS = 2;
+var EDITED_SETTLE_MS = 1000;
+var HONE_WAIT_MAX_MS = 5 * 60000;
+var HONE_POLL_MS = 1000;
 var STREAM_WAIT_MAX_MS = 5 * 60000;
 var STREAM_WAIT_POLL_MS = 250;
 var AUTO_GENERATION_TYPES = new Set(["", "normal", "swipe", "regenerate"]);
@@ -59438,6 +59447,7 @@ function createChatPipelineController(services, engine, options = {}) {
   const now = options.now ?? (() => Date.now());
   const tracker = new HostGenerationTracker({ now, maxAgeMs: STREAM_WAIT_MAX_MS });
   const publishDelays = options.publishRetry?.delaysMs?.length ? options.publishRetry.delaysMs : PUBLISH_RETRY_DELAYS;
+  const honeWaitMs = options.honeWaitMs ?? HONE_WAIT_MAX_MS;
   const publishMaxAttempts = options.publishRetry?.maxAttempts ?? PUBLISH_MAX_ATTEMPTS;
   const jobs = new Map;
   const messageJobs = new Map;
@@ -59549,12 +59559,17 @@ function createChatPipelineController(services, engine, options = {}) {
     const index = messages.findIndex((m) => m.id === messageId);
     return { index, view: index >= 0 ? messages[index] : undefined };
   };
-  const targetGuard = (target, source) => async () => {
+  const targetGuard = (target, planned) => async () => {
     const messages = await loadMessages(services.host, target.chatId);
     const { view } = findMessage(messages, target.messageId);
     const content = view ? swipeContent(view, target.swipeIndex) : null;
-    if (source !== undefined && content !== null && cleanMessageContent(content) !== source)
-      throw new DOMException("Message edited", "AbortError");
+    if (planned && content !== null && cleanMessageContent(content) !== planned.clean) {
+      const current = messageSlots(illustrationMessageKey(toHistoryMessageId(target.messageId, target.swipeIndex)), content, planned.detectors).slots;
+      if (!planned.slots.every((slot, i) => current[i]?.beforeText === slot.beforeText)) {
+        planned.onEdited();
+        throw new DOMException("Message edited", "AbortError");
+      }
+    }
     if (content === null)
       throw Object.assign(new Error(PIPELINE_TEXT.targetChanged.en), { name: "ChatResponseTargetChangedError", retryable: false });
   };
@@ -59675,6 +59690,8 @@ function createChatPipelineController(services, engine, options = {}) {
     const [chat, messages, chatData] = await Promise.all([getChat(chatId), loadMessages(services.host, chatId), services.storage.loadChatData(chatId)]);
     const { index: target, view } = findMessage(messages, s.messageId);
     if (!view || view.role !== "assistant" || view.swipeId !== 0 || view.content.trim() || signal.aborted)
+      return;
+    if (expectsHone(messages, target))
       return;
     const historyId = toHistoryMessageId(view.id, 0);
     const planKey = illustrationMessageKey(historyId);
@@ -59830,12 +59847,39 @@ function createChatPipelineController(services, engine, options = {}) {
     }
     return;
   };
+  const honeSettled = async (job) => {
+    const { chatId, messageId, swipeIndex } = job.target;
+    const signal = job.controller.signal;
+    const messages = await loadMessages(services.host, chatId);
+    const { index, view: before } = findMessage(messages, messageId);
+    if (!before || !expectsHone(messages, index))
+      return true;
+    job.snapshot.progress = phaseProgress("queued");
+    emitProgress(job);
+    const deadline = now() + honeWaitMs;
+    while (now() < deadline) {
+      await sleep3(HONE_POLL_MS, signal);
+      if (signal.aborted)
+        return false;
+      const view = findMessage(await loadMessages(services.host, chatId), messageId).view;
+      if (!view)
+        return true;
+      if (view.swipeId !== swipeIndex)
+        return false;
+      if (view.content !== before.content || view.honeRefined && !before.honeRefined)
+        return true;
+    }
+    log("info", "Hone did not change the reply in time; illustrating it as it is.", { chatId, planKey: job.planKey });
+    return true;
+  };
   const runMessageOnce = async (job, opts) => {
     const { chatId, messageId, swipeIndex } = job.target;
     const historyId = toHistoryMessageId(messageId, swipeIndex);
     const planKey = job.planKey;
     const skey = k(chatId, planKey);
     const signal = job.controller.signal;
+    let sourceEdited = false;
+    const stopped = () => sourceEdited && !signal.aborted ? { kind: "edited" } : { kind: "cancelled" };
     setRetryErrors(job, { engine: [] });
     if ((opts.automatic || opts.waitForChat) && tracker.isStreaming(chatId)) {
       job.snapshot.progress = phaseProgress("queued");
@@ -59850,6 +59894,11 @@ function createChatPipelineController(services, engine, options = {}) {
         if (shown && shown.swipeId !== swipeIndex)
           return { kind: "cancelled" };
       }
+    }
+    if (opts.automatic && !job.honeWaited) {
+      job.honeWaited = true;
+      if (!await honeSettled(job))
+        return { kind: "cancelled" };
     }
     const config = await services.storage.loadConfig();
     const chat = await getChat(chatId);
@@ -59913,8 +59962,12 @@ function createChatPipelineController(services, engine, options = {}) {
       const characterId = await speakingCharacterId(services, chat, view);
       const document2 = await services.storage.loadCharacterDocument(characterId);
       const visibility = resolveEffectiveConfig(config, { characterId, document: document2 }).nativeAssetVisibility;
-      const built = messageSlots(planKey, content, nativeDetectorsFor(characterId, "", document2));
+      const detectors = nativeDetectorsFor(characterId, "", document2);
+      const built = messageSlots(planKey, content, detectors);
       const slots = built.slots.map((s) => ({ ...s }));
+      const assertTarget = targetGuard(job.target, { clean: built.clean, slots, detectors, onEdited: () => {
+        sourceEdited = true;
+      } });
       const revisionSlot = opts.revision ? slots.find((s) => s.slotId === opts.revision.slotId) : undefined;
       if (opts.revision && !revisionSlot)
         throw new RpcFailure(labelError("conflict", PIPELINE_TEXT.noSlots));
@@ -59940,7 +59993,7 @@ function createChatPipelineController(services, engine, options = {}) {
         }
         const slot = slots[0];
         if (first && slot && first.entries[0]?.slotId === slot.slotId && !signal.aborted) {
-          await targetGuard(job.target, built.clean)();
+          await assertTarget();
           first.records = first.records.map((r) => ({ ...r, revisionId }));
           const entry = first.entries[0];
           job.snapshot.previews = [{
@@ -59985,7 +60038,7 @@ function createChatPipelineController(services, engine, options = {}) {
         settings: runSettings,
         chatData: doc0,
         signal,
-        assertTarget: targetGuard(job.target, built.clean),
+        assertTarget,
         onPhase: (phase, detail) => setPhase(job, phase, { imageIndex: detail.imageIndex === undefined ? undefined : detail.imageIndex + offset, imageCount: detail.imageCount === undefined ? requestedCount : detail.imageCount + offset, providerStage: detail.providerStage }),
         onPreviews: (updates) => {
           if (signal.aborted || opts.revision)
@@ -60037,7 +60090,7 @@ function createChatPipelineController(services, engine, options = {}) {
       }
       if (result.cancelled || signal.aborted) {
         await savePlan(chatId, { ...plan, status: previous.status, error: previous.error });
-        return { kind: "cancelled" };
+        return stopped();
       }
       if (result.error && !result.entries.length)
         throw result.failure ?? new RpcFailure(rpcError("provider-error", result.error, { ...result.errorKo ? { messageKo: result.errorKo } : {}, retryable: true }));
@@ -60127,7 +60180,7 @@ function createChatPipelineController(services, engine, options = {}) {
     } catch (e) {
       if (signal.aborted || isCancellation(e)) {
         await savePlan(chatId, { ...plan, status: previous.status, error: previous.error }).catch((err) => log("warn", "Illustration plan restore failed", toRpcError(err)));
-        return { kind: "cancelled" };
+        return stopped();
       }
       const error = errorOf(e);
       await services.storage.updateChatData(chatId, (doc) => {
@@ -60144,6 +60197,7 @@ function createChatPipelineController(services, engine, options = {}) {
     let current = opts;
     try {
       const retries = Math.max(0, Math.min(10, (await services.storage.loadConfig()).runtime.generationAutoRetryCount));
+      let edits = 0;
       for (let attempt = 0;; attempt += 1) {
         if (job.controller.signal.aborted)
           return finishJob(job, "cancelled", "cancelled");
@@ -60156,6 +60210,22 @@ function createChatPipelineController(services, engine, options = {}) {
           return finishJob(job, "completed", "success");
         if (outcome.kind === "cancelled")
           return finishJob(job, "cancelled", "cancelled");
+        if (outcome.kind === "edited") {
+          if (!opts.automatic || edits >= EDITED_RESTARTS) {
+            log("warn", "Illustration stopped: the message text changed while its image was being made.", { chatId: job.target.chatId, planKey: job.planKey });
+            return finishJob(job, "cancelled", "cancelled");
+          }
+          edits += 1;
+          attempt -= 1;
+          delete job.snapshot.previews;
+          job.snapshot.completedSlots = 0;
+          job.snapshot.progress = phaseProgress("queued");
+          emitProgress(job);
+          log("info", "The message text changed; the automatic illustration starts over on the new text.", { chatId: job.target.chatId, planKey: job.planKey });
+          await sleep3(EDITED_SETTLE_MS, job.controller.signal);
+          current = { ...current, opening: undefined };
+          continue;
+        }
         if (outcome.kind === "blocked")
           return finishJob(job, "blocked", "error", outcome.error);
         const run = job.retryErrors?.run ?? [];
@@ -62568,7 +62638,7 @@ function sharePictures(services, engine, getModules) {
     const content = `${req.text}
 
 ${PICTURE_END}`;
-    const view = { id: messageId, index: messages.length, role: "assistant", isUser: false, name: character.name, swipeId: 0, swipes: [content], content, extra: {} };
+    const view = { id: messageId, index: messages.length, role: "assistant", isUser: false, name: character.name, swipeId: 0, swipes: [content], content, extra: {}, honeRefined: false };
     const all = [...messages, view];
     const document2 = characterId ? await services.storage.loadCharacterDocument(characterId) : null;
     const built = pictureSlot(messageId, content, characterId ? nativeDetectorsFor(characterId, "", document2) : []);

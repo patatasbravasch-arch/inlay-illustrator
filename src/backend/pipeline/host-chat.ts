@@ -18,6 +18,8 @@ export interface ChatMessageView {
   /** Active swipe content. */
   content: string;
   extra: Record<string, unknown>;
+  /** The Hone extension rewrote this message (its `hone_refined` message metadata). */
+  honeRefined: boolean;
 }
 
 type RawMessage = {
@@ -30,6 +32,7 @@ type RawMessage = {
   swipes?: unknown;
   content?: unknown;
   extra?: unknown;
+  metadata?: unknown;
 };
 
 export function toMessageView(raw: RawMessage, fallbackIndex: number): ChatMessageView | null {
@@ -50,6 +53,7 @@ export function toMessageView(raw: RawMessage, fallbackIndex: number): ChatMessa
     swipes,
     content,
     extra: raw.extra && typeof raw.extra === "object" && !Array.isArray(raw.extra) ? (raw.extra as Record<string, unknown>) : {},
+    honeRefined: (raw.metadata as { hone_refined?: unknown } | null | undefined)?.hone_refined === true,
   };
 }
 
@@ -59,6 +63,14 @@ export async function loadMessages(host: SpindleHost, chatId: string): Promise<C
     const v = toMessageView(m, i);
     return v ? [v] : [];
   });
+}
+
+/** Earlier replies looked at to tell whether Hone refines the replies of a chat. */
+const HONE_LOOKBACK = 3;
+
+/** Hone refined one of the last replies before `index`: it will most likely rewrite this one too. */
+export function expectsHone(messages: readonly ChatMessageView[], index: number): boolean {
+  return messages.slice(0, Math.max(0, index)).filter((m) => m.role === "assistant").slice(-HONE_LOOKBACK).some((m) => m.honeRefined);
 }
 
 /** Content of one swipe (active swipe: `content`, which mirrors `swipes[swipe_id]`). null when the swipe does not exist. */

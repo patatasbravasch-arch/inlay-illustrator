@@ -16,11 +16,11 @@ export const STORY = [
 ].join("\n\n");
 
 export interface PipelineFixture extends FakeServices {
-  setMessages(messages: Array<{ id: string; content?: string; is_user?: boolean; swipes?: string[]; swipe_id?: number; name?: string }>): void;
+  setMessages(messages: Array<{ id: string; content?: string; is_user?: boolean; swipes?: string[]; swipe_id?: number; name?: string; metadata?: Record<string, unknown> }>): void;
   message(id: string): { content: string; swipes: string[]; swipe_id: number };
 }
 
-export function createPipelineFixture(options: { config?: unknown; messages?: Array<{ id: string; content?: string; is_user?: boolean; swipes?: string[]; swipe_id?: number }> } = {}): PipelineFixture {
+export function createPipelineFixture(options: { config?: unknown; messages?: Array<{ id: string; content?: string; is_user?: boolean; swipes?: string[]; swipe_id?: number; metadata?: Record<string, unknown> }> } = {}): PipelineFixture {
   const fx = createFakeServices({ config: options.config ?? { image: { provider: "novelai", model: "nai-diffusion-4-5-full", connectionId: "img-1" } } }) as PipelineFixture;
   fx.characters.push({
     characterId: CHARACTER_ID,

@@ -91,7 +91,7 @@ import {
   type GenerationRecord,
   type RevisionInput,
 } from "./generate.js";
-import { HostGenerationTracker, isIllustratableMessage, loadMessages, swipeContent, writeSwipeContent, type ChatMessageView } from "./host-chat.js";
+import { expectsHone, HostGenerationTracker, isIllustratableMessage, loadMessages, swipeContent, writeSwipeContent, type ChatMessageView } from "./host-chat.js";
 import { formatLabel, labelError, phaseProgress, PIPELINE_TEXT, type Label } from "./labels.js";
 import { bakeMessage, cleanMessageContent, messageSlots, stripForInterceptor, type InterceptorMessage } from "./markup.js";
 import { emptySidecar, pruneSidecar, readSidecar, sidecarPath, updateSidecar, type PipelineSidecar } from "./records.js";
@@ -120,6 +120,15 @@ const MAX_RETAINED_JOBS = 64;
 const MAX_SETTINGS_SNAPSHOTS = 16;
 /** AM auto-retry delay between attempts (`ur` 173382). */
 const AUTO_RETRY_DELAY_MS = 100;
+/** An automatic run whose message text changed starts over this many times, after a pause for the edits to settle. */
+const EDITED_RESTARTS = 2;
+const EDITED_SETTLE_MS = 1_000;
+/**
+ * Hone (message refinement extension) rewrites a reply once, after all its passes, and drops its rewrite when the message
+ * changed meanwhile. Where it refines the replies, an automatic run lets it finish first, up to this long.
+ */
+const HONE_WAIT_MAX_MS = 5 * 60_000;
+const HONE_POLL_MS = 1_000;
 /** Automatic runs and auto-retries wait up to this long for a generation streaming in the chat to end. */
 const STREAM_WAIT_MAX_MS = 5 * 60_000;
 const STREAM_WAIT_POLL_MS = 250;
@@ -227,6 +236,8 @@ interface JobRecord {
   retryErrors?: { run: readonly GenerationRetryError[]; engine: readonly GenerationRetryError[] };
   done: Promise<void>;
   dismissed?: boolean;
+  /** The automatic run already waited for Hone (once per job). */
+  honeWaited?: boolean;
   /** Settings and split revision of the job's run: Retry / Restart still work after the message's retry memory was evicted. */
   retryFrom?: { settings: ChatImageGenerationSettings; splitRevisionId?: string; analysisConfig?: unknown };
 }
@@ -271,6 +282,8 @@ export interface ControllerOptions {
   now?: () => number;
   /** Feature modules (analysis: outfit image generator for free outfit generation). */
   getModules?: () => BackendModules;
+  /** Longest wait for Hone's rewrite of a reply (tests). */
+  honeWaitMs?: number;
   /** Background re-publish of a streaming message (tests): delays per attempt (last one repeats) and the attempt limit. */
   publishRetry?: { delaysMs?: readonly number[]; maxAttempts?: number };
 }
@@ -280,6 +293,7 @@ export function createChatPipelineController(services: BackendServices, engine: 
   // A generation older than the longest stream wait counts as ended (a lost end event must not block the chat forever).
   const tracker = new HostGenerationTracker({ now, maxAgeMs: STREAM_WAIT_MAX_MS });
   const publishDelays = options.publishRetry?.delaysMs?.length ? options.publishRetry.delaysMs : PUBLISH_RETRY_DELAYS;
+  const honeWaitMs = options.honeWaitMs ?? HONE_WAIT_MAX_MS;
   const publishMaxAttempts = options.publishRetry?.maxAttempts ?? PUBLISH_MAX_ATTEMPTS;
   const jobs = new Map<string, JobRecord>();
   /** chatId \0 planKey -> running message job. */
@@ -406,12 +420,19 @@ export function createChatPipelineController(services: BackendServices, engine: 
   };
 
   /** AM `Ze` 169476: the target message and swipe must still exist. */
-  const targetGuard = (target: MessageTarget, source?: string) => async () => {
+  const targetGuard = (target: MessageTarget, planned?: { clean: string; slots: IllustrationPlan["slots"]; detectors: ReturnType<typeof nativeDetectorsFor>; onEdited(): void }) => async () => {
     const messages = await loadMessages(services.host, target.chatId);
     const { view } = findMessage(messages, target.messageId);
     const content = view ? swipeContent(view, target.swipeIndex) : null;
-    // Changing a selection only replaces our baked markup. A prose edit invalidates all planned gaps.
-    if (source !== undefined && content !== null && cleanMessageContent(content) !== source) throw new DOMException("Message edited", "AbortError");
+    // Changing a selection only replaces our baked markup. A prose edit invalidates the planned gaps, but text added after
+    // them (another extension's status block) leaves every gap where it was.
+    if (planned && content !== null && cleanMessageContent(content) !== planned.clean) {
+      const current = messageSlots(illustrationMessageKey(toHistoryMessageId(target.messageId, target.swipeIndex)), content, planned.detectors).slots;
+      if (!planned.slots.every((slot, i) => current[i]?.beforeText === slot.beforeText)) {
+        planned.onEdited();
+        throw new DOMException("Message edited", "AbortError");
+      }
+    }
     if (content === null) throw Object.assign(new Error(PIPELINE_TEXT.targetChanged.en), { name: "ChatResponseTargetChangedError", retryable: false });
   };
 
@@ -564,6 +585,8 @@ export function createChatPipelineController(services: BackendServices, engine: 
     const [chat, messages, chatData] = await Promise.all([getChat(chatId), loadMessages(services.host, chatId), services.storage.loadChatData(chatId)]);
     const { index: target, view } = findMessage(messages, s.messageId);
     if (!view || view.role !== "assistant" || view.swipeId !== 0 || view.content.trim() || signal.aborted) return;
+    // The opening would be drawn for text that Hone is about to rewrite.
+    if (expectsHone(messages, target)) return;
     const historyId = toHistoryMessageId(view.id, 0);
     const planKey = illustrationMessageKey(historyId);
     if (messageBusy(chatId, planKey) || messageLocked(chatId, view.id, planKey)) return;
@@ -650,6 +673,8 @@ export function createChatPipelineController(services: BackendServices, engine: 
     | { kind: "completed" }
     | { kind: "failed"; error: RpcError; autoRetryable: boolean; partial: boolean }
     | { kind: "cancelled" }
+    /** The message text changed under the run (another extension, or the user): its planned gaps are stale. */
+    | { kind: "edited" }
     | { kind: "blocked"; error: RpcError };
 
   /**
@@ -702,12 +727,36 @@ export function createChatPipelineController(services: BackendServices, engine: 
     return undefined;
   };
 
+  /** Waits for Hone's rewrite of the reply where Hone is in use. false: the run is over (cancelled, or the user swiped away). */
+  const honeSettled = async (job: JobRecord): Promise<boolean> => {
+    const { chatId, messageId, swipeIndex } = job.target;
+    const signal = job.controller.signal;
+    const messages = await loadMessages(services.host, chatId);
+    const { index, view: before } = findMessage(messages, messageId);
+    if (!before || !expectsHone(messages, index)) return true;
+    job.snapshot.progress = phaseProgress("queued");
+    emitProgress(job);
+    const deadline = now() + honeWaitMs;
+    while (now() < deadline) {
+      await sleep(HONE_POLL_MS, signal);
+      if (signal.aborted) return false;
+      const view = findMessage(await loadMessages(services.host, chatId), messageId).view;
+      if (!view) return true;
+      if (view.swipeId !== swipeIndex) return false;
+      if (view.content !== before.content || (view.honeRefined && !before.honeRefined)) return true;
+    }
+    log("info", "Hone did not change the reply in time; illustrating it as it is.", { chatId, planKey: job.planKey });
+    return true;
+  };
+
   const runMessageOnce = async (job: JobRecord, opts: RunOptions): Promise<Outcome> => {
     const { chatId, messageId, swipeIndex } = job.target;
     const historyId = toHistoryMessageId(messageId, swipeIndex);
     const planKey = job.planKey;
     const skey = k(chatId, planKey);
     const signal = job.controller.signal;
+    let sourceEdited = false;
+    const stopped = (): Outcome => (sourceEdited && !signal.aborted ? { kind: "edited" } : { kind: "cancelled" });
     setRetryErrors(job, { engine: [] });
     // Automatic runs and auto-retries wait while another generation streams in the chat (the next reply, a group member,
     // a swipe) instead of ending as busy; a manual start is still refused at once below (AM 214856).
@@ -722,6 +771,10 @@ export function createChatPipelineController(services: BackendServices, engine: 
         const shown = findMessage(await loadMessages(services.host, chatId), messageId).view;
         if (shown && shown.swipeId !== swipeIndex) return { kind: "cancelled" };
       }
+    }
+    if (opts.automatic && !job.honeWaited) {
+      job.honeWaited = true;
+      if (!(await honeSettled(job))) return { kind: "cancelled" };
     }
     const config = await services.storage.loadConfig();
     const chat = await getChat(chatId);
@@ -797,8 +850,10 @@ export function createChatPipelineController(services: BackendServices, engine: 
       const characterId = await speakingCharacterId(services, chat, view);
       const document = await services.storage.loadCharacterDocument(characterId);
       const visibility = resolveEffectiveConfig(config, { characterId, document }).nativeAssetVisibility;
-      const built = messageSlots(planKey, content, nativeDetectorsFor(characterId, "", document));
+      const detectors = nativeDetectorsFor(characterId, "", document);
+      const built = messageSlots(planKey, content, detectors);
       const slots = built.slots.map((s) => ({ ...s }));
+      const assertTarget = targetGuard(job.target, { clean: built.clean, slots, detectors, onEdited: () => { sourceEdited = true; } });
       const revisionSlot = opts.revision ? slots.find((s) => s.slotId === opts.revision!.slotId) : undefined;
       if (opts.revision && !revisionSlot) throw new RpcFailure(labelError("conflict", PIPELINE_TEXT.noSlots));
       const updateCount = opts.automatic || attemptKind === "initial" || attemptKind === "reroll" || (attemptKind === "retry" && !analyzerDone);
@@ -820,7 +875,7 @@ export function createChatPipelineController(services: BackendServices, engine: 
         try { first = await opening.task; } finally { signal.removeEventListener("abort", cancel); }
         const slot = slots[0];
         if (first && slot && first.entries[0]?.slotId === slot.slotId && !signal.aborted) {
-          await targetGuard(job.target, built.clean)();
+          await assertTarget();
           first.records = first.records.map((r) => ({ ...r, revisionId }));
           const entry = first.entries[0]!;
           job.snapshot.previews = [{ slotId: slot.slotId, slotIndex: slot.index, before: slot.beforeText.slice(-120),
@@ -860,7 +915,7 @@ export function createChatPipelineController(services: BackendServices, engine: 
           settings: runSettings,
           chatData: doc0,
           signal,
-          assertTarget: targetGuard(job.target, built.clean),
+          assertTarget,
           onPhase: (phase, detail) => setPhase(job, phase as GenerationPhase, { imageIndex: detail.imageIndex === undefined ? undefined : detail.imageIndex + offset, imageCount: detail.imageCount === undefined ? requestedCount : detail.imageCount + offset, providerStage: detail.providerStage }),
           onPreviews: (updates) => {
             if (signal.aborted || opts.revision) return;
@@ -902,7 +957,7 @@ export function createChatPipelineController(services: BackendServices, engine: 
       }
       if (result.cancelled || signal.aborted) {
         await savePlan(chatId, { ...plan, status: previous.status, error: previous.error });
-        return { kind: "cancelled" };
+        return stopped();
       }
       if (result.error && !result.entries.length) throw result.failure ?? new RpcFailure(rpcError("provider-error", result.error, { ...(result.errorKo ? { messageKo: result.errorKo } : {}), retryable: true }));
       if (opts.revision && !result.entries.some((e) => e.slotId === opts.revision!.slotId)) throw new RpcFailure(labelError("provider-error", PIPELINE_TEXT.revisionMissing));
@@ -993,7 +1048,7 @@ export function createChatPipelineController(services: BackendServices, engine: 
       if (signal.aborted || isCancellation(e)) {
         // A failed restore leaves the plan "generating" on disk; getMessageStates shows such a plan as interrupted.
         await savePlan(chatId, { ...plan, status: previous.status, error: previous.error }).catch((err) => log("warn", "Illustration plan restore failed", toRpcError(err)));
-        return { kind: "cancelled" };
+        return stopped();
       }
       const error = errorOf(e);
       await services.storage
@@ -1013,6 +1068,7 @@ export function createChatPipelineController(services: BackendServices, engine: 
     let current = opts;
     try {
       const retries = Math.max(0, Math.min(10, (await services.storage.loadConfig()).runtime.generationAutoRetryCount));
+      let edits = 0;
       for (let attempt = 0; ; attempt += 1) {
         if (job.controller.signal.aborted) return finishJob(job, "cancelled", "cancelled");
         if (attempt > 0) {
@@ -1022,6 +1078,23 @@ export function createChatPipelineController(services: BackendServices, engine: 
         const outcome = await runMessageOnce(job, current);
         if (outcome.kind === "completed") return finishJob(job, "completed", "success");
         if (outcome.kind === "cancelled") return finishJob(job, "cancelled", "cancelled");
+        if (outcome.kind === "edited") {
+          // Nobody asked an automatic run to stop: it starts over on the new text. A manual run ends, as the user edited it.
+          if (!opts.automatic || edits >= EDITED_RESTARTS) {
+            log("warn", "Illustration stopped: the message text changed while its image was being made.", { chatId: job.target.chatId, planKey: job.planKey });
+            return finishJob(job, "cancelled", "cancelled");
+          }
+          edits += 1;
+          attempt -= 1;
+          delete job.snapshot.previews;
+          job.snapshot.completedSlots = 0;
+          job.snapshot.progress = phaseProgress("queued");
+          emitProgress(job);
+          log("info", "The message text changed; the automatic illustration starts over on the new text.", { chatId: job.target.chatId, planKey: job.planKey });
+          await sleep(EDITED_SETTLE_MS, job.controller.signal);
+          current = { ...current, opening: undefined };
+          continue;
+        }
         if (outcome.kind === "blocked") return finishJob(job, "blocked", "error", outcome.error);
         // AM `fail` (115606): every failed run adds an "분석·생성" record to the job's retry errors.
         const run = job.retryErrors?.run ?? [];

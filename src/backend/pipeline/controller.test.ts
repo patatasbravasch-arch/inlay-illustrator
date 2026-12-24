@@ -164,6 +164,77 @@ describe("manual generation, locks, cancel, retry", () => {
     expect(Object.keys(fx.chatData.get(CHAT_ID)!.history.entriesById)).toHaveLength(0);
   });
 
+  test("an automatic run starts over when another extension rewrites the reply", async () => {
+    const { fx, engine, pipeline } = setup();
+    const rewritten = "Rewritten opening.\n\nA different second paragraph.";
+    engine.beforeImages = (n) => { if (n === 1) fx.setMessages([{ id: "m1", content: rewritten }]); };
+    await pipeline.handleGenerationEnded({ generationId: "g1", chatId: CHAT_ID, messageId: "m1", generationType: "normal" });
+    await waitFor(() => finished(fx).length > 0);
+    expect(finished(fx).map((f) => f.result)).toEqual(["completed"]);
+    expect(engine.runs.length).toBe(2);
+    expect(fx.message("m1").content).toContain("data-inlay-illustrator-image-id");
+    expect(cleanMessageContent(fx.message("m1").content)).toBe(rewritten);
+  });
+
+  test("an automatic run gives up when the reply keeps changing", async () => {
+    const { fx, engine, pipeline } = setup();
+    engine.beforeImages = (n) => { fx.setMessages([{ id: "m1", content: `Version ${n}.\n\nEnd.` }]); };
+    await pipeline.handleGenerationEnded({ generationId: "g1", chatId: CHAT_ID, messageId: "m1", generationType: "normal" });
+    await waitFor(() => finished(fx).length > 0);
+    expect(finished(fx)[0]!.result).toBe("cancelled");
+    expect(engine.runs.length).toBe(3);
+  });
+
+  describe("Hone refines the replies of the chat", () => {
+    const earlier = { id: "m0", content: "Earlier reply.\n\nRefined.", metadata: { hone_refined: true } };
+    const refined = "A refined opening.\n\nA refined ending.";
+
+    test("an automatic run waits for the refined text", async () => {
+      const { fx, engine, pipeline } = setup({ messages: [earlier, { id: "m1", content: STORY }] });
+      await pipeline.handleGenerationEnded({ generationId: "g1", chatId: CHAT_ID, messageId: "m1", generationType: "normal" });
+      await new Promise((r) => setTimeout(r, 1200));
+      expect(engine.runs.length).toBe(0);
+      expect(fx.message("m1").content).toBe(STORY);
+      fx.setMessages([earlier, { id: "m1", content: refined, metadata: { hone_refined: true } }]);
+      await waitFor(() => finished(fx).length > 0);
+      expect(finished(fx)[0]!.result).toBe("completed");
+      expect(engine.runs.length).toBe(1);
+      expect(cleanMessageContent(fx.message("m1").content)).toBe(refined);
+    });
+
+    test("a manual run does not wait, and a wait that runs out illustrates the reply as it is", async () => {
+      const manual = setup({ messages: [earlier, { id: "m1", content: STORY }] });
+      await manual.pipeline.start({ chatId: CHAT_ID, messageId: "m1", swipeIndex: 0 });
+      await waitFor(() => finished(manual.fx).length > 0, 900);
+      const fx = createPipelineFixture({ messages: [earlier, { id: "m1", content: STORY }] });
+      const { pipeline } = createPipelineModule(fx.services, undefined, { engine: createFakeEngine(), honeWaitMs: 100 });
+      await pipeline.handleGenerationEnded({ generationId: "g1", chatId: CHAT_ID, messageId: "m1", generationType: "normal" });
+      await waitFor(() => finished(fx).length > 0);
+      expect(finished(fx)[0]!.result).toBe("completed");
+      expect(cleanMessageContent(fx.message("m1").content)).toBe(STORY);
+    });
+
+    test("cancel ends the wait", async () => {
+      const { fx, engine, pipeline } = setup({ messages: [earlier, { id: "m1", content: STORY }] });
+      await pipeline.handleGenerationEnded({ generationId: "g1", chatId: CHAT_ID, messageId: "m1", generationType: "normal" });
+      pipeline.cancel({ chatId: CHAT_ID });
+      await waitFor(() => finished(fx).length > 0);
+      expect(finished(fx)[0]!.result).toBe("cancelled");
+      expect(engine.runs.length).toBe(0);
+    });
+  });
+
+  test("text appended after the reply keeps the image being made", async () => {
+    const { fx, engine, pipeline } = setup();
+    const appended = `${STORY}\n\n<status>Rainy</status>`;
+    engine.beforeImages = () => { fx.setMessages([{ id: "m1", content: appended }]); };
+    await pipeline.handleGenerationEnded({ generationId: "g1", chatId: CHAT_ID, messageId: "m1", generationType: "normal" });
+    await waitFor(() => finished(fx).length > 0);
+    expect(finished(fx)[0]!.result).toBe("completed");
+    expect(engine.runs.length).toBe(1);
+    expect(cleanMessageContent(fx.message("m1").content)).toBe(appended);
+  });
+
   test("cancel restores the plan status and reports cancelled", async () => {
     const { fx, engine, pipeline } = setup();
     engine.beforeImages = (_n, input) =>
