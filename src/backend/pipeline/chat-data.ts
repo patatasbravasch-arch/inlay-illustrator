@@ -87,6 +87,7 @@ export function commitPlanToTree(tree: HistoryTree, plan: IllustrationPlan): His
       parentRevisionId: revision.parentRevisionId,
       status: revision.status,
       requestedCount: Math.max(1, revision.requestedCount),
+      ...(typeof revision.endSlotIndex === "number" ? { endSlotIndex: revision.endSlotIndex } : {}),
       error: revision.error,
       createdAt: revision.createdAt,
       ...(revision.deletedSlotIndices?.length ? { deletedSlotIndices: [...revision.deletedSlotIndices] } : {}),
@@ -137,6 +138,7 @@ export interface BakeSelection {
   revisionId: string;
   blocks: BakeBlock[];
   entryCount: number;
+  endSlotIndex?: number;
 }
 
 /**
@@ -175,7 +177,13 @@ export function bakeSelection(doc: ChatDataDocument, planKey: string, input: { c
       }),
     };
   });
-  return { revisionId: message.activeRevisionId, blocks, entryCount: blocks.length };
+  const activeRev = message.revisions.find((r) => r.revisionId === message.activeRevisionId);
+  return {
+    revisionId: message.activeRevisionId,
+    blocks,
+    entryCount: blocks.length,
+    ...(typeof activeRev?.endSlotIndex === "number" ? { endSlotIndex: activeRev.endSlotIndex } : {}),
+  };
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -183,6 +191,8 @@ export function bakeSelection(doc: ChatDataDocument, planKey: string, input: { c
  * ---------------------------------------------------------------------------------------------- */
 
 export interface UiStateInput {
+  /** Current host text, used to verify that a placement is still published. */
+  content?: string;
   chatId: string;
   messageId: string;
   swipeIndex: number;
@@ -211,7 +221,10 @@ export function messageUiState(doc: ChatDataDocument, input: UiStateInput): Chat
   const resolved = activeRevisionId ? listRevisionSlots(doc.history, planKey, activeRevisionId) : [];
   const slots: ChatSlotUi[] = resolved.map((s) => {
     const entries = [...s.entries].sort(compareHistoryEntries);
+    const anchor = input.content?.includes('data-inlay-illustrator-entry-id="' + s.defaultEntry.entryId + '"')
+      ? plan?.slots.find(p => p.slotId === s.slot.slotId) : undefined;
     return {
+      ...(anchor ? { placement: { before: anchor.beforeText.slice(-120), after: anchor.afterText.slice(0, 120) } } : {}),
       slotId: s.slot.slotId,
       slotIndex: s.slot.slotIndex,
       entries: entries.map((e) => {
@@ -248,6 +261,7 @@ export function messageUiState(doc: ChatDataDocument, input: UiStateInput): Chat
     revisions,
     activeRevisionId,
     slots,
+    ...(plan?.nativeAssetSuppressed && activeRevisionId && slots.some(s => s.placement) ? { suppressNativeAssets: true } : {}),
     allSlotsDeleted: !!active && slots.length === 0 && !!active.deletedSlotIndices?.length,
     ...(input.lastError ? { lastError: input.lastError } : plan?.status === "error" && plan.error ? { lastError: { code: "provider-error", message: plan.error, retryable: true } } : {}),
   };

@@ -35,7 +35,7 @@ export function footerTarget(bubble: Element): { target: Element; position: Inse
 }
 
 export function isStreamingBubble(bubble: Element): boolean {
-  return bubble.getAttribute("data-part") === "streaming" || !!bubble.closest('[data-part="streaming"]');
+  return !!(bubble.closest('[data-part="streaming"]') || bubble.querySelector('[data-message-streaming="true"]'));
 }
 
 export interface BakedBlock { block: Element; frame: Element; image: HTMLImageElement | null; attrs: IllustrationAttributes }
@@ -47,7 +47,10 @@ export function bakedBlocks(root: ParentNode): BakedBlock[] {
     const attrs = readIllustrationAttributes((name) => block.getAttribute(name));
     if (!attrs) return;
     const frame = block.querySelector(FRAME_SELECTOR) ?? block;
-    out.push({ block, frame, image: block.querySelector("img"), attrs });
+    // An undecoded or missing host image can have a temporary preview
+    // over it. Never mistake our overlay for the saved image.
+    const image = [...frame.querySelectorAll("img")].find(img => !img.closest("[data-ii-preview]")) ?? null;
+    out.push({ block, frame, image, attrs });
   });
   return out;
 }

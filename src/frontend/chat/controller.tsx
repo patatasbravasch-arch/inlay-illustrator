@@ -18,6 +18,9 @@ import { createPuppetRenderer, type PuppetHandle, type PuppetRenderer, type Pupp
 import { ChatRuntime, type ToastCommand } from "./runtime.js";
 import { ChatRuntimeStore, errorDialogTitle } from "./runtime-store.js";
 import { createPreviewLayer } from "./previews.js";
+import { mergeFrames, publishedFrames, type PreviewJob } from "./preview-handoff.js";
+import { createIslandStyles, nativeAssetStyle } from "./native-assets.js";
+import { createPendingDisplay } from "./pending-display.js";
 import { CHAT_SIDE_CSS } from "./styles.js";
 import type { RuntimeToastModel } from "./toast-model.js";
 import type { RuntimeCornerPreference } from "./corner.js";
@@ -125,6 +128,11 @@ export function createChatSide(ctx: SpindleFrontendContext, app: AppController, 
   let puppetRenderer: PuppetRenderer | null = null;
 
   disposers.push(ctx.dom.addStyle(CHAT_SIDE_CSS));
+  const islands = createIslandStyles(doc);
+  disposers.push(islands.destroy);
+  let assetCss = "";
+  let releaseAssetStyle: (() => void) | undefined;
+  disposers.push(() => releaseAssetStyle?.());
 
   /* ---------------- runtime host (body level) ---------------- */
   let hostRoot: HTMLElement;
@@ -155,7 +163,8 @@ export function createChatSide(ctx: SpindleFrontendContext, app: AppController, 
 
   /* ---------------- helpers ---------------- */
   function schedule(delay = debounceMs): void {
-    if (destroyed || timer) return;
+    if (destroyed || (timer && delay > 0)) return;
+    if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
       reconcile();
@@ -317,8 +326,27 @@ export function createChatSide(ctx: SpindleFrontendContext, app: AppController, 
   }
 
   const previews = createPreviewLayer(inject, uninject);
+  const pendingDisplay = createPendingDisplay(inject, uninject);
+  disposers.push(ctx.dom.addStyle('[data-virtual-index]:has(> [data-ii-display-hold])::before{display:none!important}'));
+  disposers.push(pendingDisplay.destroy);
   const settling = new Map<string, GenerationJobSnapshot>();
+  // Navigating the host can precede the backend's cancellation. Keep old
+  // job IDs out of both progress events and the app's still-running list.
+  const departed = new Set<string>();
+  // Expiry only bounds orphaned jobs (disconnect, interrupted host). The
+  // visible handoff is acknowledged by saved entry IDs, never by a timer.
   const settlingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  function remember(job: GenerationJobSnapshot) {
+    let prior = settling.get(job.jobId);
+    if (job.attemptKind === "automatic" && !prior) {
+      for (const [key, candidate] of settling) {
+        if (candidate.chatId !== job.chatId || historyIdOfKey(candidate.messageKey) !== historyIdOfKey(job.messageKey)) continue;
+        if (key.startsWith("stream:") && !job.jobId.startsWith("stream:")) prior = candidate;
+        clearSettling(key);
+      }
+    }
+    settling.set(job.jobId, mergeFrames(prior, job));
+  }
   function clearSettling(id: string) {
     clearTimeout(settlingTimers.get(id));
     settlingTimers.delete(id);
@@ -350,7 +378,9 @@ export function createChatSide(ctx: SpindleFrontendContext, app: AppController, 
     runtime.setFlags({ chatActive: !!chatId, chatId, overlayOpen: isOverlayOpen() });
     const bubbles = chatId ? listBubbles() : [];
     const now = Date.now();
-    const unknown = bubbles.map((b) => b.messageId).filter((id) => !states.has(id) && !inflight.has(id));
+    // A live assistant can be a staged, empty message. Ask for its saved
+    // controls after the stream; its previews already have a target.
+    const unknown = bubbles.filter((b) => !isStreamingBubble(b.element)).map((b) => b.messageId).filter((id) => !states.has(id) && !inflight.has(id));
     const missing = unknown.filter((id) => (retryAt.get(id) ?? 0) <= now);
     if (missing.length) void fetchStates(missing);
     const nextRetry = Math.min(...unknown.map((id) => retryAt.get(id) ?? Infinity));
@@ -361,19 +391,74 @@ export function createChatSide(ctx: SpindleFrontendContext, app: AppController, 
 
     const jobs = app.state.generationJobs;
     for (const [key, at] of pendingFooter) if (now - at > pendingTimeoutMs) pendingFooter.delete(key);
-    const settlingJobs = Object.fromEntries(settling);
+    for (const job of Object.values(jobs)) {
+      if (job.chatId === chatId && job.status === "running" && job.attemptKind === "automatic" &&
+          !job.slotId && !departed.has(job.jobId) && !settling.has(job.jobId) && !app.isFinishedJob(job.jobId)) remember(job);
+    }
+    const renderJobs = { ...jobs, ...Object.fromEntries(settling) };
+    for (const id of departed) delete renderJobs[id];
+    const hiddenAssets: string[] = [];
+    const previewsByTarget = new Map<string, GenerationJobSnapshot>();
+    for (const j of Object.values(renderJobs)) {
+      if (j.chatId !== chatId || j.attemptKind !== "automatic" || j.status !== "running" ||
+          app.isFinishedJob(j.jobId) && !settling.has(j.jobId)) continue;
+      const id = messageIdOfHistoryKey(j.messageKey);
+      // Keep a ready frame through handoff even if the successor is still waiting.
+      if (j.previews?.some(p => p.imageId) || (j.suppressNativeAssets && !previewsByTarget.has(id))) {
+        previewsByTarget.set(id, j);
+      }
+    }
+    // IN_PROGRESS may arrive before the host mounts its staged reply.
+    // Install the scoped rule now so the first asset never paints on its own.
+    for (const [id, job] of previewsByTarget) {
+      if (job.suppressNativeAssets && !job.messageKey.startsWith("stream:") &&
+          !bubbles.some(b => b.messageId === id)) hiddenAssets.push(id);
+    }
+    const streamingCount = bubbles.filter(b => isStreamingBubble(b.element)).length;
     const previewRows: Parameters<typeof previews.sync>[0] = [];
     const liveFooters = new Set<string>();
     const liveFrames = new Set<Element>();
     for (const { messageId, element } of bubbles) {
       const state = states.get(messageId) ?? null;
       const blocks = blocksByBubble.get(element) ?? [];
-      if (state && state.eligible && !isStreamingBubble(element)) {
-        const job = jobForMessage(jobs, state) ?? jobForMessage(settlingJobs, state);
-        const swipe = hostSwipes.get(messageId);
-        if (job?.previews?.length && (swipe === undefined || swipe === state.swipeIndex)) {
+      const streaming = isStreamingBubble(element);
+      const swipe = hostSwipes.get(messageId);
+      let job: PreviewJob | undefined;
+      const matching = state?.eligible && (swipe === undefined || swipe === state.swipeIndex) ? state : undefined;
+      if (streaming || !matching) {
+        job = previewsByTarget.get(messageId);
+        // Some hosts only provide a target id at completion. A pending turn
+        // may follow exactly one streaming bubble in the same chat.
+        if (!job && streaming && streamingCount === 1) {
+          const pending = [...previewsByTarget.values()].filter(j => j.messageKey.startsWith("stream:"));
+          if (pending.length === 1) job = pending[0];
+        }
+        if (!streaming && (element.getAttribute("data-part") === "user" ||
+            swipe !== undefined && job && !job.messageKey.endsWith("@" + swipe))) job = undefined;
+      } else {
+        job = jobForMessage(renderJobs, matching);
+        const published = publishedFrames(matching);
+        if (published && (!job || app.isFinishedJob(job.jobId))) {
+          const confirmed = !job || !job.previews?.some(p => p.imageId) ||
+            job.previews.some(p => p.imageId && matching.slots.some(s => s.entries.some(e => e.imageId === p.imageId)));
+          if (confirmed) {
+            if (job) clearSettling(job.jobId);
+            // Healthy persisted images don't need a preview layer. Keep the
+            // asset rule, and repair only missing/undecoded display blocks.
+            job = published;
+          }
+        }
+      }
+      if (job?.suppressNativeAssets && element.getAttribute("data-part") !== "user") hiddenAssets.push(messageId);
+      // Listen for reading gestures before the first image can land.
+      if (job && (job.previews?.length || streaming)) {
+        const saved = job.jobId.startsWith("published:");
+        if (!saved || previews.hasMessage(job) || job.previews?.some(p => !blocks.some(b =>
+          b.attrs.imageId === p.imageId && b.image?.complete && b.image.naturalWidth > 0))) {
           previewRows.push({ bubble: element, job, blocks });
         }
+      }
+      if (state?.eligible && !streaming) {
         liveFooters.add(messageId);
         renderFooter(messageId, element, state, jobs);
       }
@@ -383,7 +468,16 @@ export function createChatSide(ctx: SpindleFrontendContext, app: AppController, 
         syncPuppet(block);
       }
     }
-    previews.sync(previewRows, app.state.config?.runtime.chatImageWidthPercent ?? 70);
+    islands.update(bubbles.filter(b => hiddenAssets.includes(b.messageId)).map(b => b.element));
+    const css = nativeAssetStyle(hiddenAssets);
+    if (assetCss !== css) {
+      releaseAssetStyle?.();
+      releaseAssetStyle = css ? ctx.dom.addStyle(css) : undefined;
+      assetCss = css;
+    }
+    const released = pendingDisplay.releaseReady();
+    previews.sync(previewRows, app.state.config?.runtime.chatImageWidthPercent ?? 70, released);
+    pendingDisplay.sync(previewRows);
     for (const [id, wrapper] of footers) {
       if (!liveFooters.has(id) || !wrapper.isConnected) {
         uninject(wrapper);
@@ -630,24 +724,41 @@ export function createChatSide(ctx: SpindleFrontendContext, app: AppController, 
     void fetchStates(ids.length ? ids : [...states.keys()]);
   }));
   disposers.push(client.on("generation.progress", (job) => {
-    if (app.isFinishedJob(job.jobId)) return;
+    if (departed.has(job.jobId) || app.isFinishedJob(job.jobId)) return;
+    // The first stream can arrive before the initial deferred DOM pass
+    // (also when resuming an already-open chat).
+    if (job.chatId !== chatId && job.chatId === options.getActiveChatId()) reconcile();
     if (job.chatId === chatId && job.slotId && job.phase === "committing") {
       const bubble = footers.get(messageIdOfHistoryKey(job.messageKey))?.closest("[data-message-id]");
       const target = bubble && bakedBlocks(bubble).find((block) => block.attrs.slotId === job.slotId);
       if (target) previews.protect(target.block);
     }
     // The final RPC and the host's markdown re-render can arrive in either order.
-    // Bridge that gap with completed frames only. Never retain a cancelled job.
-    if (job.chatId === chatId && job.status === "running" && job.previews?.some((p) => p.imageId)) {
-      settling.set(job.jobId, { ...job, previews: job.previews.filter((p) => p.imageId) });
-    } else if (job.status !== "success" && job.status !== "partial") clearSettling(job.jobId);
+    // Bridge that gap with the card's visibility and any completed frames.
+    if (job.chatId === chatId && job.status === "running" && !job.slotId &&
+        (job.suppressNativeAssets || job.previews?.some(p => p.imageId) || job.attemptKind === "automatic" || settling.has(job.jobId))) {
+      remember(job);
+    } else if (job.status !== "success" && job.status !== "partial" && job.status !== "queued") clearSettling(job.jobId);
     runtime.trackJob(job);
-    schedule();
+    if (job.suppressNativeAssets && job.phase === "waiting-chat") reconcile();
+    else if (job.previews?.some(p => p.imageId)) schedule(0);
+    else schedule();
   }));
   disposers.push(client.on("generation.finished", (payload) => {
-    if (payload.result === "completed" && settling.has(payload.jobId)) {
-      settlingTimers.set(payload.jobId, setTimeout(() => { clearSettling(payload.jobId); schedule(0); }, 2500));
-    } else clearSettling(payload.jobId);
+    if ((payload.result === "completed" || payload.result === "presentation-deferred") && settling.has(payload.jobId)) {
+      clearTimeout(settlingTimers.get(payload.jobId));
+      settlingTimers.set(payload.jobId, setTimeout(() => { clearSettling(payload.jobId); schedule(0); }, 120_000));
+    } else {
+      clearSettling(payload.jobId);
+      // A final job can be refused before its first running event. In
+      // that case it never adopted the completed stream's snapshots.
+      if (!payload.jobId.startsWith("stream:") && payload.result !== "completed") {
+        for (const [id, job] of settling) {
+          if (id.startsWith("stream:") && app.isFinishedJob(id) && job.chatId === payload.chatId &&
+              historyIdOfKey(job.messageKey) === historyIdOfKey(payload.messageKey)) clearSettling(id);
+        }
+      }
+    }
     runtime.finish(payload, regenJobs.has(payload.jobId) ? "regenerate" : "initial");
     regenJobs.delete(payload.jobId);
     for (const [key] of pendingFooter) if (historyIdOfKey(key) === historyIdOfKey(payload.messageKey)) pendingFooter.delete(key);
@@ -656,7 +767,7 @@ export function createChatSide(ctx: SpindleFrontendContext, app: AppController, 
     }
     if (payload.chatId === chatId) {
       const id = messageIdOfHistoryKey(payload.messageKey);
-      void fetchStates(states.has(id) ? [id] : [...states.keys()]);
+      if (!id.startsWith("stream:")) void fetchStates([id]);
     }
     schedule();
   }));
@@ -715,26 +826,80 @@ export function createChatSide(ctx: SpindleFrontendContext, app: AppController, 
     }
   };
   onHost("CHAT_SWITCHED", () => schedule(0));
+  onHost("GENERATION_STARTED", () => {
+    for (const [id, job] of settling) if (id.startsWith("stream:") && job.chatId === chatId) clearSettling(id);
+    schedule(0);
+  });
   for (const name of ["MESSAGE_SWIPED", "MESSAGE_EDITED", "MESSAGE_DELETED", "SWIPE_EDITED", "CHARACTER_MESSAGE_RENDERED"]) {
     onHost(name, (payload) => {
+      const origin = (payload as { chatId?: string } | null)?.chatId;
+      if (origin && origin !== chatId) return;
       const id = payloadMessageId(payload);
       const swipe = (payload as { message?: { swipe_id?: unknown } } | null)?.message?.swipe_id;
       if (id && typeof swipe === "number") hostSwipes.set(id, swipe);
+      const action = (payload as { action?: unknown } | null)?.action;
+      const updating = name === "MESSAGE_SWIPED" && action === "updated";
+      if (id && ((name === "MESSAGE_SWIPED" && !updating) || name === "MESSAGE_DELETED")) {
+        for (const job of [...Object.values(app.state.generationJobs), ...settling.values()]) {
+          if (job.chatId !== chatId || messageIdOfHistoryKey(job.messageKey) !== id || job.attemptKind !== "automatic") continue;
+          if (name === "MESSAGE_SWIPED" && action !== "deleted" && typeof swipe === "number" &&
+              job.messageKey.endsWith("@" + swipe)) continue;
+          clearSettling(job.jobId);
+          departed.add(job.jobId);
+          if (departed.size > 64) departed.delete(departed.values().next().value!);
+        }
+      }
       if (id && states.has(id)) void fetchStates([id]);
+      if (name === "MESSAGE_SWIPED" || name === "MESSAGE_DELETED") schedule(0);
       else schedule();
     });
   }
   for (const name of ["GENERATION_ENDED", "MESSAGE_SENT", "GENERATION_STOPPED"]) {
-    onHost(name, () => {
+    onHost(name, (payload) => {
+      // A non-staged host can identify the message only at GENERATION_ENDED.
+      // Bind that exact generation before the streaming attribute disappears.
+      if (name === "GENERATION_ENDED") {
+        const event = payload as { generationId?: string; chatId?: string; error?: unknown;
+          generationType?: string; message?: { swipe_id?: number } } | undefined;
+        const id = payloadMessageId(payload);
+        const job = event?.generationId && settling.get("stream:" + event.generationId);
+        if (id && job && event?.chatId === chatId && !event.error && job.chatId === chatId &&
+            job.messageKey === "stream:" + event.generationId) {
+          const swipe = event.message?.swipe_id ?? hostSwipes.get(id) ??
+            (event.generationType === "normal" ? 0 : states.get(id)?.swipeIndex);
+          if (swipe !== undefined && Number.isSafeInteger(swipe) && swipe >= 0) {
+            settling.set(job.jobId, { ...job, messageKey: "illustration:" + id + "@" + swipe });
+            reconcile();
+          }
+        }
+      }
       // A finished reply may become eligible; drop "no footer" answers so they are asked again.
       for (const [id, state] of states) if (state === null) states.delete(id);
       schedule(150);
     });
   }
 
+  const onBakedLoad = (event: Event) => {
+    const image = event.target as Element | null;
+    if (image?.closest?.('[data-inlay-illustrator="true"]') && !image.closest("[data-ii-preview]")) schedule(0);
+  };
+  doc.addEventListener("load", onBakedLoad, true);
+  disposers.push(() => doc.removeEventListener("load", onBakedLoad, true));
   const ObserverCtor = (win as unknown as { MutationObserver?: typeof MutationObserver }).MutationObserver;
   if (ObserverCtor) {
     const observer = new ObserverCtor((mutations) => {
+      // Host markdown can replace the whole response every token. Reattach
+      // before the next paint instead of showing 60 ms of collapsed content.
+      if (previews.detached() || mutations.some(m => m.attributeName === "data-display-pending" ||
+          (m.removedNodes.length && [...m.removedNodes].some(n => n.nodeType === 1 &&
+            ((n as Element).matches('[data-inlay-illustrator],img[src*="/api/v1/image-gen/results/"]') ||
+              (n as Element).querySelector("[data-inlay-illustrator]")))) ||
+          m.attributeName === "data-message-streaming" || m.attributeName === "data-message-row-measuring" ||
+          (assetCss && [...m.addedNodes].some(n => n.nodeType === 1 &&
+            ((n as Element).matches("[data-lumiverse-html-island]") || (n as Element).querySelector("[data-lumiverse-html-island]")))))) {
+        reconcile();
+        return;
+      }
       for (const mutation of mutations) {
         const target = mutation.target as Element;
         const own = typeof target.closest === "function" ? target.closest(`[${WRAPPER_ATTR}]`) : null;
@@ -744,7 +909,7 @@ export function createChatSide(ctx: SpindleFrontendContext, app: AppController, 
         }
       }
     });
-    observer.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-state", "data-part", "data-message-id"] });
+    observer.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-state", "data-part", "data-message-id", "data-display-pending", "data-message-streaming", "data-message-row-measuring", "src"] });
     disposers.push(() => observer.disconnect());
   }
 

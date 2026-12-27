@@ -67,6 +67,8 @@ export interface FakeServicesOverrides {
   log?: Partial<RunLog>;
   /** Initial global config (normalized). */
   config?: unknown;
+  /** Initial chat image generation settings override. */
+  chatImageGeneration?: Partial<ChatImageGenerationSettings>;
 }
 
 export interface FakeServices {
@@ -168,7 +170,10 @@ export function createFakeServices(overrides: FakeServicesOverrides = {}): FakeS
     events: [],
   };
 
-  let chatImageSettings: ChatImageGenerationSettings = clone(DEFAULT_CHAT_IMAGE_GENERATION_SETTINGS);
+  let chatImageSettings: ChatImageGenerationSettings = clone({
+    ...DEFAULT_CHAT_IMAGE_GENERATION_SETTINGS,
+    ...overrides.chatImageGeneration,
+  });
   let uiState: UiState = createDefaultUiState();
 
   const events: EventBus = {
@@ -387,6 +392,7 @@ export function createFakeServices(overrides: FakeServicesOverrides = {}): FakeS
     async getJson<T>() {
       return [] as unknown as T;
     },
+    async suggestNovelAITags() { return []; },
     acceptFrontendMessage() {
       return false;
     },

@@ -127,6 +127,9 @@ export const CHAT_SIDE_CSS = String.raw`
   opacity: 0;
   transition: opacity .16s ease;
 }
+/* The wrapper already provides the spacing. Prose image margins inside
+   a fixed-ratio frame expose its background and clip the opposite edge. */
+.inlay-illustrator-frame > img.inlay-illustrator-img { margin: 0 !important; }
 /* Host prose CSS caps message images (max-height: var(--prose-image-max-height, 240px)); blocks baked before the inline
    max-height:none fix still need this override. height:auto: the frame has the image's ratio, so the image fills it
    without a percentage height (which some hosts leave unresolved). */
@@ -381,6 +384,7 @@ export const CHAT_SIDE_CSS = String.raw`
 .ii-am-root .ii-am-chat-toast[data-ii-tone="danger"] .ii-am-chat-toast__spinner::after { content: "!"; }
 .ii-am-root .ii-am-chat-toast__copy { display: flex; min-width: 0; align-items: baseline; gap: 7px; white-space: nowrap; }
 .ii-am-root .ii-am-chat-toast__message { min-width: 0; flex: 1 1 auto; overflow: hidden; font-weight: 700; text-overflow: ellipsis; }
+.ii-am-root .ii-am-chat-toast[data-ii-kind="generation"] .ii-am-chat-toast__message { font-variant-numeric: tabular-nums; }
 .ii-am-root .x-risu-am-runtime-toast__retry-count,
 .ii-am-root .ii-am-chat-toast__retry-count {
   color: #efa5ae;
@@ -479,6 +483,7 @@ export const CHAT_SIDE_CSS = String.raw`
 }
 .ii-am-root .ii-am-chat-count__settings,
 .ii-am-root .ii-am-chat-count__quantity { display: flex; min-width: 0; max-width: 100%; align-items: center; gap: 4px; }
+.ii-am-root .ii-am-chat-count__settings { flex-wrap: wrap; }
 .ii-am-root .ii-am-chat-count__panel::before {
   content: "";
   position: absolute;
@@ -514,7 +519,9 @@ export const CHAT_SIDE_CSS = String.raw`
 .ii-am-root .ii-am-chat-count__scene-button { width: auto; min-width: 42px; max-width: min(104px, 100%); height: 32px; overflow: hidden; padding: 0 8px; border-radius: 8px; background: var(--ii-am-chat-control-bg); font: var(--ii-am-chat-font); white-space: nowrap; }
 .ii-am-root .ii-am-chat-count__scene-label { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .ii-am-root .ii-am-chat-count__option.ii-am-chat-count__retry { width: auto; padding-inline: 10px; white-space: nowrap; }
+.ii-am-root .ii-am-chat-count__generation-mode,
 .ii-am-root .ii-am-chat-count__mode { position: relative; flex: 0 0 auto; }
+.ii-am-root .ii-am-chat-count__option.ii-am-chat-count__auto { width: auto; min-width: 42px; padding: 0 8px; white-space: nowrap; }
 .ii-am-root .ii-am-chat-count__resolution { position: relative; flex: 0 0 auto; }
 .ii-am-root .ii-am-chat-count__resolution-button svg,
 .ii-am-root .ii-am-chat-count__coordinates svg { width: 20px; height: 20px; }

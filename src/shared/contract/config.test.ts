@@ -35,6 +35,17 @@ import { UNLIMITED_IMAGE_COUNT } from "./chat.js";
 type AnyRec = Record<string, any>;
 
 describe("config defaults", () => {
+  test("NovelAI art direction is opt-in and its options round-trip in the model settings", () => {
+    const options = { artDirection: true, artDirectionContext: true, artDirectionRefine: false, artDirectionIdentity: true, artDirectionEarly: true };
+    const config = normalizeConfig({ novelai: options });
+    expect(mergeStoredConfig(splitConfigForStorage(config)).novelai).toMatchObject(options);
+    expect(normalizeConfig({ novelai: { artDirection: "false", artDirectionRefine: 1, artDirectionEarly: "true" } }).novelai).toEqual(DEFAULT_CONFIG.novelai);
+    expect(DEFAULT_CONFIG.novelai.artDirection).toBeUndefined();
+    expect(DEFAULT_CONFIG.novelai.artDirectionIdentity).toBeUndefined();
+    expect(DEFAULT_CONFIG.novelai.artDirectionEarly).toBeUndefined();
+    expect(normalizeConfig({ novelai: { artDirectionEarly: false } }).novelai.artDirectionEarly).toBe(false);
+  });
+
   test("normalize({}) equals DEFAULT_CONFIG and is idempotent", () => {
     const c = normalizeConfig({});
     expect(c).toEqual(createDefaultConfig());
@@ -258,6 +269,12 @@ describe("chat image generation settings (Km parity)", () => {
     const settings = normalizeChatImageGenerationSettings({ analysisMode: "split", splitAnalysis: { totalCount: 500, batchSize: 10 } }, undefined, UNLIMITED_IMAGE_COUNT);
     expect(settings.splitAnalysis).toEqual({ totalCount: SPLIT_ANALYSIS_MAX_TOTAL, batchSize: 10 });
     expect(settings.analysisMode).toBe("split");
+  });
+  test("AM 0.9.94 illustrationSource: fresh defaults use chat; saved separate settings stay separate; manual drops chat", () => {
+    expect(normalizeChatImageGenerationSettings(undefined).illustrationSource).toBe("chat");
+    expect(normalizeChatImageGenerationSettings({ autoGenerationEnabled: true }).illustrationSource).toBeUndefined();
+    expect(normalizeChatImageGenerationSettings({ autoGenerationEnabled: true, illustrationSource: "chat" }).illustrationSource).toBe("chat");
+    expect(normalizeChatImageGenerationSettings({ autoGenerationEnabled: false, illustrationSource: "chat" }).illustrationSource).toBeUndefined();
   });
 });
 

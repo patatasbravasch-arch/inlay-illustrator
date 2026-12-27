@@ -7,7 +7,9 @@ import { createFullMockBackend } from "../dev/mock/index.js";
 import { mockChat } from "../dev/mock/chat.js";
 import { renderChatFixture } from "../dev/chat-fixture.js";
 import { createChatSide, type ChatSideController, type ChatSideOptions } from "./controller.js";
-import { capturePosition } from "./previews.js";
+import { capturePosition, createPreviewLayer } from "./previews.js";
+import { bakedBlocks, findBakedImage } from "./dom.js";
+import { renderIllustrationBlock } from "../../shared/contract/chat-dom.js";
 import { runtimeCornerPreference } from "./corner.js";
 import { createZoomViewer, type ZoomViewer } from "../zoom/index.js";
 
@@ -101,6 +103,18 @@ describe("chat side (DOM, dev mock)", () => {
     send("ready");
     const img = await until(() => wrapper.querySelector("img"));
     expect(img.getAttribute("src")).toBe("/api/v1/image-gen/results/ready");
+    // A theme's normal image spacing must stay outside the fixed-size frame.
+    const theme = doc.createElement("style");
+    theme.textContent = '[data-message-id] img { margin: 34px 0; }';
+    doc.body.appendChild(theme);
+    const other = doc.createElement("img");
+    bubble.appendChild(other);
+    for (const image of [img, q(".inlay-illustrator-frame > img.inlay-illustrator-img")!]) {
+      const css = doc.defaultView!.getComputedStyle(image);
+      expect(css.marginTop).toBe("0px");
+      expect(css.marginBottom).toBe("0px");
+    }
+    expect(doc.defaultView!.getComputedStyle(other).marginTop).toBe("34px");
     expect(wrapper.firstElementChild?.getAttribute("style")).toBe(style);
     const frame = wrapper.firstElementChild;
     Object.assign(preview, { width: 1024, height: 576 });
@@ -114,6 +128,188 @@ describe("chat side (DOM, dev mock)", () => {
     r.mock.emit("generation.finished", { jobId: "progress", chatId: "chat-1", messageKey: "illustration:msg-4@0", result: "cancelled" });
     await until(() => !bubble.querySelector("[data-ii-preview]"));
     expect(bubble.querySelectorAll("p")).toHaveLength(2);
+  });
+
+  test("shows ready images in the live reply before a saved state exists, without inserting queued placeholders", async () => {
+    const r = rig();
+    await r.app.init();
+    const row = doc.createElement("div");
+    row.dataset.messageId = "staged";
+    doc.body.appendChild(row);
+    const html = '<article data-message-id="staged" data-part="streaming"><div data-message-streaming="true"><p>The train slowed.</p><p>The platform was empty.</p></div></article>';
+    row.innerHTML = html;
+    const preview = { slotId: "c", slotIndex: 0, before: "The train slowed.", after: "", width: 832, height: 1216 };
+    const send = (id?: string, chatId = "chat-1", messageId = "staged", jobId = "stream:g") => r.mock.emit("generation.progress", {
+      jobId, chatId, messageKey: "illustration:" + messageId + "@0", attemptKind: "automatic",
+      status: "running", phase: "streaming-preview", progress: { label: "Image 1/2" }, requestedCount: 2,
+      completedSlots: id ? 1 : 0, failedSlots: 0, canRetry: false, canRestart: false, previews: [{ ...preview, imageId: id }],
+    });
+    send("foreign", "chat-2", "staged", "stream:foreign");
+    send("another", "chat-1", "elsewhere", "stream:unrelated");
+    send();
+    r.chat.reconcileNow();
+    expect(row.querySelector("[data-ii-preview]")).toBeNull();
+    send("arrival");
+    const img = await until(() => row.querySelector("[data-ii-preview] img"));
+    expect(img.getAttribute("src")).toEndWith("/arrival");
+    expect(row.querySelector(".ii-am-chat-footer")).toBeNull();
+    expect(row.querySelector("[data-ii-preview]")?.previousElementSibling?.textContent).toBe("The train slowed.");
+    row.innerHTML = html.replace("empty.", "empty. A whistle sounded.");
+    await until(() => row.querySelector("[data-ii-preview] img"));
+    expect(row.querySelector("[data-ii-preview] img")).toBe(img);
+    expect(row.querySelectorAll("[data-ii-preview]")).toHaveLength(1);
+    r.mock.emit("generation.finished", { jobId: "stream:g", chatId: "chat-1", messageKey: "illustration:staged@0", result: "completed" });
+    send("arrival", "chat-1", "staged", "job:final");
+    r.chat.reconcileNow();
+    expect(row.querySelector("[data-ii-preview] img")).toBe(img);
+    expect(row.querySelectorAll("[data-ii-preview]")).toHaveLength(1);
+  });
+
+  test("hides card images while waiting and through host redraws without hiding the Inlay preview", async () => {
+    const r = rig();
+    await r.app.init();
+    const row = doc.createElement("div");
+    const asset = '<span class="_proseImageWrap_1"><img src="/api/v1/images/alice" data-lightbox></span>';
+    const html = '<article data-message-id="live" data-part="streaming"><img class="avatar" src="/api/v1/images/avatar">' +
+      '<div data-component="MessageContent" data-message-streaming="true"><p>At the gate.</p><p>' + asset + '</p>' +
+      '<div class="image-container" style="background-image: url(&quot;/api/v1/images/alice&quot;);height:510px" tabindex="0">\n</div>' +
+      '<div class="themed" style="background-image:url(/api/v1/images/paper)">Dialogue</div>' +
+      '<img class="raw" src="alice"><p>She waved.</p><img data-lightbox class="link" src="https://example.org/foo"></div></article>';
+    row.innerHTML = html + html.replace('id="live"', 'id="other"').replace('part="streaming"', 'part="character"');
+    const display = (selector: string) => doc.defaultView!.getComputedStyle(row.querySelector(selector)!).display;
+    const target = { jobId: "stream:card", chatId: "chat-1", messageKey: "illustration:live@0" };
+    const waiting = { ...target, attemptKind: "automatic", status: "running", phase: "waiting-chat", suppressNativeAssets: true,
+      progress: { label: "Waiting" }, requestedCount: 1, completedSlots: 0, failedSlots: 0, canRetry: false, canRestart: false } as const;
+    r.mock.emit("generation.progress", waiting);
+    await until(() => r.app.state.generationJobs[target.jobId]);
+    r.chat.reconcileNow();
+    doc.body.appendChild(row);
+    expect(display("span img[data-lightbox]")).toBe("none");
+    expect(display(".raw")).toBe("none");
+    expect(display(".image-container")).toBe("none");
+    expect(display(".themed")).not.toBe("none");
+    expect(display('[data-message-id="other"] .image-container')).not.toBe("none");
+    expect(display(".avatar")).not.toBe("none");
+    expect(display(".link")).not.toBe("none");
+    expect(display('[data-message-id="other"] span img')).not.toBe("none");
+    r.mock.emit("generation.progress", { ...waiting, phase: "streaming-preview", completedSlots: 1,
+      previews: [{ slotId: "c", slotIndex: 0, before: "At the gate.", after: "She waved.", width: 832, height: 1216, imageId: "arrival" }] });
+    const img = await until(() => row.querySelector<HTMLImageElement>("[data-ii-preview] img"));
+    // Lumiverse's nodeKey uses the id of each non-image sibling. A card
+    // tile and a preview must never be candidates for the same node.
+    const preview = img.closest("[data-ii-preview]")!;
+    expect(!!preview.id).toBe(true);
+    expect(preview.id).not.toBe(row.querySelector(".image-container")!.id);
+    // Re-render the whole message while the image is detached and finishes decoding.
+    row.innerHTML = html.replace("alice", "alice2");
+    Object.defineProperty(img, "decode", { value: undefined });
+    img.dispatchEvent(new doc.defaultView!.Event("load"));
+    expect(display("span img[data-lightbox]")).toBe("none");
+    r.chat.reconcileNow();
+    expect(row.querySelector("[data-ii-preview] img")).toBe(img);
+    expect(img.style.opacity).toBe("1");
+    expect(display("[data-ii-preview] img")).not.toBe("none");
+    r.mock.emit("generation.finished", { ...target, result: "completed" });
+    await until(() => r.app.isFinishedJob(target.jobId));
+    r.chat.reconcileNow();
+    expect(display("span img[data-lightbox]")).toBe("none");
+    r.host.emitHostEvent("MESSAGE_SWIPED", { message: { id: "live", swipe_id: 1 } });
+    r.chat.reconcileNow();
+    expect(display("span img[data-lightbox]")).not.toBe("none");
+    expect(display(".image-container")).not.toBe("none");
+  });
+
+  test("a recycled preview's missing inner nodes, source and both prose anchors recover before paint", async () => {
+    const r = rig();
+    await r.app.init();
+    const row = doc.createElement("article");
+    row.dataset.messageId = "recycled";
+    row.dataset.part = "streaming";
+    row.innerHTML = '<div data-message-streaming="true"><p>The tram stopped.</p><p>In the rain.</p></div>';
+    doc.body.appendChild(row);
+    const preview = { slotId: "slot-a", slotIndex: 0, imageId: "tram", before: "The tram stopped.", after: "In the rain.", width: 832, height: 1216 };
+    r.mock.emit("generation.progress", {
+      jobId: "stream:recycle", chatId: "chat-1", messageKey: "illustration:recycled@0", attemptKind: "automatic",
+      status: "running", phase: "streaming-preview", progress: { label: "Live" }, requestedCount: 1,
+      completedSlots: 1, failedSlots: 0, canRetry: false, canRestart: false, previews: [preview], suppressNativeAssets: true,
+    });
+    const selector = "[data-ii-preview] img";
+    const img = await until(() => row.querySelector(selector));
+    row.querySelector("[data-ii-preview]")!.replaceChildren();
+    await until(() => row.querySelector(selector) === img);
+    img.remove();
+    await until(() => row.querySelector(selector) === img);
+    img.setAttribute("src", "/api/v1/images/native");
+    await until(() => row.querySelector(selector)?.getAttribute("src")?.endsWith("/tram"));
+    row.innerHTML = '<div data-message-streaming="true"><p>New heading</p><div class="asset-container asset-scene" style="height:300px"></div><p>Formatted.</p></div>';
+    await until(() => row.querySelector(selector) === img);
+    expect(row.querySelectorAll(selector)).toHaveLength(1);
+    expect(img.closest("[data-ii-preview]")?.previousElementSibling?.textContent).toBe("New heading");
+    expect(doc.defaultView!.getComputedStyle(row.querySelector(".asset-scene")!).display).toBe("none");
+  });
+
+  test("stream handoff merges incremental arrivals, preserves updated swipes and clears real failures", async () => {
+    const r = rig();
+    await r.app.init();
+    const row = doc.createElement("article");
+    row.dataset.messageId = "handoff";
+    row.dataset.part = "streaming";
+    row.innerHTML = '<div data-message-streaming="true"><p>First.</p><p>Second.</p><p>Third.</p></div>';
+    doc.body.appendChild(row);
+    const target = { chatId: "chat-1", messageKey: "illustration:handoff@0" };
+    const first = { slotId: "first", slotIndex: 0, before: "First.", after: "Second.", width: 700, height: 920, imageId: "one" };
+    const next = { ...first, slotId: "second", slotIndex: 1, before: "Second.", after: "Third.", imageId: "two" };
+    const send = (jobId: string, previews: typeof first[]) => r.mock.emit("generation.progress", {
+      ...target, jobId, attemptKind: "automatic", status: "running", phase: "generating", progress: { label: "Live" },
+      requestedCount: 2, completedSlots: previews.length, failedSlots: 0, canRetry: false, canRestart: false, previews,
+    });
+    const images = () => row.querySelectorAll("[data-ii-preview] img");
+    send("stream:first", [first]);
+    const img = await until(() => images()[0]);
+    r.mock.emit("generation.finished", { ...target, jobId: "stream:first", result: "completed" });
+    await until(() => r.app.isFinishedJob("stream:first"));
+    expect(r.chat.runtime.finished.some(f => f.jobId === "stream:first")).toBe(false);
+    r.host.emitHostEvent("MESSAGE_SWIPED", { action: "updated", message: { id: "handoff", swipe_id: 0 } });
+    r.chat.reconcileNow();
+    expect(images()[0] === img).toBe(true);
+    send("final:first", []);
+    send("final:first", [next]);
+    await until(() => images().length === 2);
+    expect(images()[0] === img).toBe(true);
+    r.mock.emit("generation.finished", { ...target, jobId: "final:first", result: "cancelled" });
+    await until(() => images().length === 0);
+    send("stream:second", [first]);
+    await until(() => images().length === 1);
+    r.mock.emit("generation.finished", { ...target, jobId: "stream:second", result: "completed" });
+    await until(() => r.app.isFinishedJob("stream:second"));
+    r.mock.emit("generation.finished", { ...target, jobId: "final:declined", result: "failed" });
+    await until(() => images().length === 0);
+  });
+
+  test("restores native assets on cancellation and leaves Show alone", async () => {
+    const r = rig();
+    await r.app.init();
+    const row = doc.createElement("article");
+    row.dataset.messageId = "cancel";
+    row.dataset.part = "streaming";
+    row.innerHTML = '<div data-message-streaming="true"><img src="/api/v1/images/card"></div>';
+    doc.body.appendChild(row);
+    const target = { jobId: "stream:cancel", chatId: "chat-1", messageKey: "stream:cancel" };
+    const waiting = { ...target, attemptKind: "automatic", status: "running", phase: "waiting-chat",
+      progress: { label: "Waiting" }, requestedCount: 1, completedSlots: 0, failedSlots: 0, canRetry: false, canRestart: false } as const;
+    const display = () => doc.defaultView!.getComputedStyle(row.querySelector("img")!).display;
+    r.mock.emit("generation.progress", waiting);
+    await until(() => r.app.state.generationJobs[target.jobId]);
+    r.chat.reconcileNow();
+    expect(display()).not.toBe("none");
+    r.mock.emit("generation.progress", { ...waiting, suppressNativeAssets: true });
+    await until(() => r.app.state.generationJobs[target.jobId]?.suppressNativeAssets);
+    r.chat.reconcileNow();
+    expect(display()).toBe("none");
+    r.mock.emit("generation.finished", { ...target, result: "cancelled" });
+    await until(() => r.app.isFinishedJob(target.jobId));
+    r.chat.reconcileNow();
+    expect(display()).not.toBe("none");
   });
 
   test("anchor follows the visible paragraph through replacement, respects scrolling and pins only the bottom", () => {
@@ -155,6 +351,127 @@ describe("chat side (DOM, dev mock)", () => {
     place(25);
     partial();
     expect(scroller.scrollTop).toBe(165);
+  });
+
+  test("leaves the virtual tail and saved rows to Lumiverse, even across handoff", () => {
+    const scroller = doc.createElement("div");
+    scroller.dataset.chatScroll = "true";
+    scroller.innerHTML = '<article data-virtual-index="1" data-message-id="staged"><div data-message-streaming="true"><p>Story</p></div></article>';
+    doc.body.appendChild(scroller);
+    let height = 1000, y = 5;
+    Object.defineProperties(scroller, { clientHeight: { value: 250 }, scrollHeight: { get: () => height } });
+    scroller.querySelector("p")!.getBoundingClientRect = () => ({ top: y, bottom: y + 30 } as DOMRect);
+    scroller.scrollTop = 750;
+    const follow = capturePosition(scroller, true);
+    height += 510;
+    follow();
+    expect(scroller.scrollTop).toBe(750);
+    scroller.scrollTop = 300;
+    const reading = capturePosition(scroller, true);
+    y += 90;
+    reading();
+    expect(scroller.scrollTop).toBe(390);
+    scroller.querySelector("div")!.removeAttribute("data-message-streaming");
+    const saved = capturePosition(scroller, true);
+    y += 90;
+    reading();
+    saved();
+    expect(scroller.scrollTop).toBe(390);
+  });
+
+  test("the host can adopt a preview by URL without losing the zoomable saved image", () => {
+    const layer = createPreviewLayer((target, where) =>
+      target.insertAdjacentElement(where, doc.createElement("div"))!, el => el.remove());
+    const bubble = doc.createElement("article");
+    doc.body.appendChild(bubble);
+    bubble.innerHTML = "<p>Midday on the quay.</p>";
+    const p = { slotId: "slot", slotIndex: 0, before: "Midday on the quay.", after: "", width: 768, height: 1024, imageId: "quay" };
+    const job = { jobId: "stream:test", chatId: "c", messageKey: "illustration:m@0", attemptKind: "automatic" as const, previews: [p] };
+    try {
+      layer.sync([{ bubble, blocks: [], job }], 70);
+      const img = bubble.querySelector("img")!;
+      Object.defineProperties(img, { naturalWidth: { value: p.width }, complete: { value: true } });
+      bubble.insertAdjacentHTML("beforeend", renderIllustrationBlock({
+        ...p, ...job, messageId: "m", swipeId: 0, revisionId: "r", entryId: "e", assetName: "quay",
+        imageIndex: 0, entryIndex: 1, entryCount: 1, widthPercent: 70, canRegenerate: true,
+      }));
+      // reconcileMessageHtml pools img elements by src across the entire reply.
+      const block = bakedBlocks(bubble)[0]!;
+      block.image!.replaceWith(img);
+      layer.sync([{ bubble, blocks: bakedBlocks(bubble), job }], 70);
+      expect(bubble.querySelector("[data-ii-preview]")).toBeNull();
+      expect(block.frame.querySelector("img")).toBe(img);
+      const hit = findBakedImage({ target: img } as unknown as Event);
+      expect(hit?.attrs.entryId).toBe("e");
+      layer.destroy();
+      expect(block.frame.querySelector("img")).toBe(img);
+    } finally {
+      layer.destroy();
+      bubble.remove();
+    }
+  });
+
+  test("a preview below an older message cannot drag the reader down on a late virtual resize", async () => {
+    const previews = createPreviewLayer((target, where) =>
+      target.insertAdjacentElement(where, doc.createElement("div"))!, el => el.remove());
+    const list = doc.createElement("div");
+    list.dataset.chatScroll = "true";
+    list.innerHTML = '<article data-virtual-index="1" data-message-id="earlier"><p>Keep reading here.</p></article>' +
+      '<article data-virtual-index="2" data-message-id="tail" data-part="streaming"><div data-message-streaming="true"><p>The docks.</p></div></article>';
+    doc.body.appendChild(list);
+    Object.defineProperties(list, { clientHeight: { value: 240 }, scrollHeight: { value: 2400 } });
+    list.scrollTop = 350;
+    const first = list.querySelector("p")!;
+    first.getBoundingClientRect = () => ({ top: 360 - list.scrollTop, bottom: 440 - list.scrollTop } as DOMRect);
+    previews.sync([{ bubble: list.lastElementChild!, blocks: [], job: { jobId: "stream:tail", chatId: "chat-1", messageKey: "illustration:tail@0",
+      attemptKind: "automatic", status: "running", phase: "streaming-preview", progress: { label: "Ready" },
+      requestedCount: 1, completedSlots: 1, failedSlots: 0, canRetry: false, canRestart: false,
+      previews: [{ slotId: "slot", slotIndex: 0, before: "The docks.", after: "", width: 600, height: 800, imageId: "dock" }] } }], 70);
+    // The list measures a newly inserted row on the following frame.
+    list.scrollTop += 640;
+    list.dispatchEvent(new doc.defaultView!.Event("scroll"));
+    try {
+      await new Promise(resolve => win.requestAnimationFrame(resolve));
+      expect(list.scrollTop).toBe(350);
+      expect(first.getBoundingClientRect().top).toBe(10);
+      expect(list.querySelectorAll("[data-ii-preview] img")).toHaveLength(1);
+      list.dispatchEvent(new doc.defaultView!.Event("wheel"));
+      list.scrollTop = 525;
+      await new Promise(resolve => win.requestAnimationFrame(resolve));
+      expect(list.scrollTop).toBe(525);
+    } finally {
+      previews.destroy();
+    }
+  });
+
+  test("a wheel gesture prevents a redraw from reclaiming the reader's scroll position", async () => {
+    const r = rig();
+    await r.app.init();
+    const list = doc.createElement("div");
+    list.dataset.chatScroll = "true";
+    list.innerHTML = '<article data-message-id="reading" data-part="streaming"><p>A small boat.</p></article>';
+    doc.body.appendChild(list);
+    Object.defineProperty(list, "clientHeight", { value: 240 });
+    Object.defineProperty(list, "scrollHeight", { value: 1200 });
+    list.scrollTop = 350;
+    const measure = (top: number) => {
+      list.querySelector("p")!.getBoundingClientRect = () => ({ top, bottom: top + 60 } as DOMRect);
+    };
+    measure(10);
+    r.mock.emit("generation.progress", { jobId: "stream:read", chatId: "chat-1", messageKey: "illustration:reading@0",
+      attemptKind: "automatic", status: "running", phase: "streaming-preview", progress: { label: "Ready" },
+      requestedCount: 1, completedSlots: 1, failedSlots: 0, canRetry: false, canRestart: false,
+      previews: [{ slotId: "slot", slotIndex: 0, before: "A small boat.", after: "", width: 600, height: 800, imageId: "boat" }] });
+    await until(() => list.querySelector("[data-ii-preview]"));
+    list.dispatchEvent(new doc.defaultView!.Event("wheel"));
+    list.querySelector("article")!.innerHTML = "<p>A small boat.</p>";
+    measure(30);
+    r.chat.reconcileNow();
+    list.scrollTop = 290;
+    measure(90);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(list.scrollTop).toBe(290);
+    expect(list.querySelectorAll("[data-ii-preview]")).toHaveLength(1);
   });
 
   test("footer generate starts a job, shows busy, and the new revision arrives", async () => {
@@ -291,11 +608,18 @@ describe("chat side (DOM, dev mock)", () => {
     expect(retry.getAttribute("aria-label")).toBe("Settings save failed: retry save");
     expect(retry.getAttribute("title")).toBe("Retry settings save");
     expect(retry.previousElementSibling?.className).toBe("ii-am-chat-count__quantity");
-    expect(q(".ii-am-chat-count__settings .ii-am-chat-count__auto")?.textContent).toBe("Auto");
+    expect(q(".ii-am-chat-count__settings .ii-am-chat-count__auto")?.textContent).toBe("Simultaneous");
     r.mock.handlers["chatImageGeneration.set"] = realSet;
     retry.click();
     await until(() => calls(r, "chatImageGeneration.set").length === 2 && !q(".ii-am-chat-count__retry"));
     expect((calls(r, "chatImageGeneration.set")[1]!.params as { settings: { countPolicy: { max: number } } }).settings.countPolicy.max).toBe(2);
+    // 3-way generation mode menu switches to Auto, exposing Split in the count menu (AM 0.9.94).
+    q(".ii-am-chat-count__auto")!.click();
+    await until(() => q('.ii-am-chat-count__generation-menu [role="menuitemradio"]'));
+    const items = [...doc.querySelectorAll('.ii-am-chat-count__generation-menu [role="menuitemradio"]')];
+    expect(items.map((el) => el.textContent)).toEqual(["Simultaneous", "Auto", "Manual"]);
+    (items[1] as HTMLElement).click();
+    await until(() => q(".ii-am-chat-count__auto")?.textContent === "Auto");
   });
 
   test("floating count panel: the panel sits in a fixed anchor that opens away from the handle (AM 0.9.91)", async () => {

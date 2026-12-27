@@ -9,12 +9,12 @@ They need `acorn` and `eslint-scope` (devDependencies). Run everything from the 
 
 ## Current upstream
 
-Use [0.9.93.2](https://github.com/acahaAM/Asset-Maid/commit/3e61d741cd55008893c3c4be03100666f4719c2c).
-Its `AssetMaid.js` SHA-256 is `46439f28d78b706f289f37ed98ba4f5cf1f737383f0dd09560ba36bdf0981cf7`.
-Use the steps below from 0.9.90 (`86e4a4d`) through 0.9.91 (`5b242c8`) to 0.9.93.2 (`3e61d74`).
-For the second pass use `OLD=0.9.91.n90`, `AM_NEW_SUFFIX=_932` and output `0.9.93.2.n90.js`.
+Use [0.9.94](https://github.com/acahaAM/Asset-Maid/commit/0eafd3f195e05526e5a383f715cd932af4da3187).
+Its `AssetMaid.js` SHA-256 is `0051a80a94e652769ab6cc2f6816524dc4a494a55042a69975966aaecf6fb3c1`.
+Use the steps below from 0.9.90 (`86e4a4d`) through 0.9.91 (`5b242c8`) and 0.9.93.2 (`3e61d74`) to 0.9.94 (`0eafd3f`).
+For the 0.9.94 pass use `OLD=0.9.93.2.n90`, `AM_NEW_SUFFIX=_94` and output `0.9.94.n90.js`.
 Pipe the raw source to Prettier on stdin if the ignored working directory causes it to skip formatting.
-The second comparison reported nine differences in UI and host functions outside all three slices.
+The 0.9.94 check-diff reported eleven differences in UI components outside all three slices (`check hits: []` for all three manifests).
 Confirm no changed unit occurs in the generated manifests before reusing this result.
 
 ## The idea
@@ -75,8 +75,9 @@ stay canonical. If the working folder is lost, rebuild the chain from upstream's
 | `translate.mjs` | Renames the new bundle's top-level identifiers to canonical names with scope analysis (a local that would capture a renamed reference is renamed to `_l_<name>`; shorthand properties keep their key), then replaces every unit that is equal to its old counterpart up to local names by the old text, and verifies the result unit by unit. |
 | `difflocals.mjs` | Aligns local names between the old and new text of each changed unit, so the diff shows only real edits. |
 | `regions.mjs` | Splits the diff into regions and marks each unit as in or out of a generated core. |
-| `slice.mjs` | The engine slicer: the full top-level dependency closure of the config's roots, verbatim, with clock and RNG access rewritten to `amEnv`. Writes the core, `names.json` and a manifest. |
+| `slice.mjs` | Extracts the full dependency closure of the config roots, routes the clock and RNG through `amEnv` and inserts one optional split projection observer. If the queue changes, review its handled-slot check and cancellation signals before updating the AST match. Writes the core, `names.json` and a manifest. |
 | `index_units.mjs` | Lists the top-level units of a bundle (historical helper). |
+| `character-qualifier.mjs` | Both slicers call this guard for the engine, auto and analysis cores. It permits qualified character names in `identity.character_tag` via `src/shared/character-tags.ts`. Verify the catalog validator against the new upstream source if the guard fails. |
 
 `translate.mjs` reports `capturedLocals` (locals it had to rename) and `globalClash` (must be empty), and it refuses to
 reuse old text for a pair that is not strictly equal (`refusedReuse`).

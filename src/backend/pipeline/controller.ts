@@ -11,6 +11,7 @@
  *   the persisted History and is idempotent, so a failed publish is simply retried.
  * - History / zoom / chat state / chat DOM operations used by rpc/handlers/chat.ts.
  */
+import type { InterceptorContextDTO, InterceptorResultDTO, LlmMessageDTO } from "lumiverse-spindle-types";
 import {
   appendGeneratedEntry,
   chatKeyForChat,
@@ -92,8 +93,9 @@ import {
   type RevisionInput,
 } from "./generate.js";
 import { expectsHone, HostGenerationTracker, isIllustratableMessage, loadMessages, swipeContent, writeSwipeContent, type ChatMessageView } from "./host-chat.js";
-import { formatLabel, labelError, phaseProgress, PIPELINE_TEXT, type Label } from "./labels.js";
-import { bakeMessage, cleanMessageContent, messageSlots, stripForInterceptor, type InterceptorMessage } from "./markup.js";
+import { formatLabel, labelError, phaseProgress, PIPELINE_TEXT, streamingPreviewProgress, type Label } from "./labels.js";
+import { bakeMessage, cleanMessageContent, messageSlots, simultaneousStory, stripForInterceptor, type InterceptorMessage } from "./markup.js";
+import { createChatAnalysisManager, type ActiveChatAnalysisTurn, type SettleReplyResult, type StoredChatAnalysisContinuation } from "./chat-analysis.js";
 import { emptySidecar, pruneSidecar, readSidecar, sidecarPath, updateSidecar, type PipelineSidecar } from "./records.js";
 import { selectionSummaryOf } from "./selection-summary.js";
 import { readLayout, readLayoutEdit } from "../../shared/scene-layout.js";
@@ -184,6 +186,8 @@ export interface ChatPipeline {
   handleGenerationEnded(payload: unknown): Promise<void>;
   handleHostEvent(event: string, payload: unknown): Promise<void>;
   stripForInterceptor<T extends InterceptorMessage>(messages: readonly T[]): T[];
+  interceptRequest(messages: LlmMessageDTO[], context?: InterceptorContextDTO): Promise<LlmMessageDTO[] | InterceptorResultDTO>;
+  syncDisplayRegex(enabled?: boolean): Promise<void>;
   recover(): Promise<void>;
   dispose(): void;
 
@@ -420,16 +424,15 @@ export function createChatPipelineController(services: BackendServices, engine: 
   };
 
   /** AM `Ze` 169476: the target message and swipe must still exist. */
-  const targetGuard = (target: MessageTarget, planned?: { clean: string; slots: IllustrationPlan["slots"]; detectors: ReturnType<typeof nativeDetectorsFor>; onEdited(): void }) => async () => {
+  const targetGuard = (target: MessageTarget, source?: string, sameStory?: (clean: string) => boolean, onEdited?: () => void) => async () => {
     const messages = await loadMessages(services.host, target.chatId);
     const { view } = findMessage(messages, target.messageId);
     const content = view ? swipeContent(view, target.swipeIndex) : null;
-    // Changing a selection only replaces our baked markup. A prose edit invalidates the planned gaps, but text added after
-    // them (another extension's status block) leaves every gap where it was.
-    if (planned && content !== null && cleanMessageContent(content) !== planned.clean) {
-      const current = messageSlots(illustrationMessageKey(toHistoryMessageId(target.messageId, target.swipeIndex)), content, planned.detectors).slots;
-      if (!planned.slots.every((slot, i) => current[i]?.beforeText === slot.beforeText)) {
-        planned.onEdited();
+    // Changing a selection only replaces our baked markup. A prose edit invalidates all planned gaps.
+    if (source !== undefined && content !== null) {
+      const clean = cleanMessageContent(content);
+      if (clean !== source && !sameStory?.(clean)) {
+        onEdited?.();
         throw new DOMException("Message edited", "AbortError");
       }
     }
@@ -443,7 +446,34 @@ export function createChatPipelineController(services: BackendServices, engine: 
 
   /* ---------------------------------------------------------------- publish (AM `ce` 172533, `ye`/`xe` retries) */
 
-  const publishOnce = async (chatId: string, planKey: string): Promise<PublishResult> => {
+  // An auxiliary card can finish after the illustration job. Only the just
+  // committed swipe and revision are eligible for a card-only re-projection.
+  // Never regenerate, re-apply to an edited story, or fight an extension loop.
+  type CardCommit = {
+    revisionId: string;
+    sameStory: (clean: string) => boolean;
+    /** Exact host text from the last write and, for a repair, its triggering edit. */
+    published?: string;
+    expected?: string;
+    expires: number;
+    repairs: number;
+  };
+  const cardCommits = new Map<string, CardCommit>();
+  const changedCardLayer = (card: CardCommit, content: string) => {
+    if (card.published === undefined || content === card.published) return false;
+    const clean = cleanMessageContent(content);
+    return clean.replace(/\s+/gu, " ").trim() !== cleanMessageContent(card.published).replace(/\s+/gu, " ").trim() &&
+      card.sameStory(clean);
+  };
+  const rememberCard = (key: string, revisionId: string, sameStory: CardCommit["sameStory"]) => {
+    for (const [id, entry] of cardCommits) if (entry.expires <= now()) cardCommits.delete(id);
+    while (cardCommits.size >= 16) cardCommits.delete(cardCommits.keys().next().value!);
+    const card: CardCommit = { revisionId, sameStory, expires: now() + 120_000, repairs: 0 };
+    cardCommits.set(key, card);
+    return card;
+  };
+
+  const publishOnce = async (chatId: string, planKey: string, card?: CardCommit): Promise<PublishResult> => {
     const historyId = planKey.replace(/^illustration:/u, "");
     const parsed = parseHistoryMessageId(historyId);
     if (!parsed) return "missing";
@@ -452,10 +482,14 @@ export function createChatPipelineController(services: BackendServices, engine: 
     const { view } = findMessage(messages, parsed.messageId);
     const content = view ? swipeContent(view, parsed.swipeIndex) : null;
     if (!view || view.role !== "assistant" || content === null) return "missing";
+    if (card && (card.expires <= now() || (card.expected !== undefined &&
+        (view.swipeId !== parsed.swipeIndex || content !== card.expected)))) return "missing";
     const [doc, config, chat] = await Promise.all([services.storage.loadChatData(chatId), services.storage.loadConfig(), getChat(chatId)]);
     const characterId = await speakingCharacterId(services, chat, view);
     const { visibility, document } = await nativeVisibility(config, characterId);
     const selection = bakeSelection(doc, planKey, { chatId, messageId: parsed.messageId, swipeIndex: parsed.swipeIndex, widthPercent: config.runtime.chatImageWidthPercent });
+    if (card && (disposed || cardCommits.get(k(chatId, planKey)) !== card || card.revisionId !== selection.revisionId ||
+        !card.sameStory(cleanMessageContent(content)))) return "missing";
     const result = bakeMessage({
       content,
       messageKey: planKey,
@@ -463,12 +497,27 @@ export function createChatPipelineController(services: BackendServices, engine: 
       // AM `le` 213429: hidden native assets stay hidden even when every slot was deleted.
       suppressNative: visibility === "hidden",
       nativeAssetDetectors: nativeDetectorsFor(characterId, "", document),
+      ...(selection.endSlotIndex !== undefined ? { endSlotIndex: selection.endSlotIndex } : {}),
     });
-    if (!result.changed) return "published";
+    if (!result.changed) {
+      if (card) card.published = content;
+      return "published";
+    }
     // Identity re-check right before the write (AM Wf 23015): same message, same swipe text, no host generation.
     const fresh = findMessage(await loadMessages(services.host, chatId), parsed.messageId).view;
-    if (!fresh || swipeContent(fresh, parsed.swipeIndex) !== content) return tracker.isStreaming(chatId, parsed.messageId) ? "streaming" : "missing";
+    const latest = fresh ? swipeContent(fresh, parsed.swipeIndex) : null;
+    if (!fresh || latest !== content) {
+      // Re-read on a compatible card write between the read and the update.
+      // Never send the earlier string over it.
+      return tracker.isStreaming(chatId, parsed.messageId) || (card && latest !== null && card.sameStory(cleanMessageContent(latest)))
+        ? "streaming" : "missing";
+    }
     if (tracker.isStreaming(chatId, parsed.messageId)) return "streaming";
+    if (card) {
+      if (disposed || cardCommits.get(k(chatId, planKey)) !== card ||
+          (card.expected !== undefined && fresh.swipeId !== parsed.swipeIndex)) return "missing";
+      card.published = result.text;
+    }
     await writeSwipeContent(services.host, chatId, fresh, parsed.swipeIndex, result.text);
     return "published";
   };
@@ -478,11 +527,11 @@ export function createChatPipelineController(services: BackendServices, engine: 
    * two swipes of one message written at once would restore each other's old text. "streaming" schedules background
    * retries (120/400/1000/2000 ms, then every 2 s).
    */
-  const publish = (chatId: string, planKey: string, attempt = 0): Promise<PublishResult> => {
+  const publish = (chatId: string, planKey: string, attempt = 0, card?: CardCommit): Promise<PublishResult> => {
     const key = k(chatId, parseHistoryMessageId(planKey.replace(/^illustration:/u, ""))?.messageId ?? planKey);
     const run = (publishChains.get(key) ?? Promise.resolve()).then(
-      () => publishOnce(chatId, planKey),
-      () => publishOnce(chatId, planKey),
+      () => publishOnce(chatId, planKey, card),
+      () => publishOnce(chatId, planKey, card),
     );
     const tail = run.catch(() => undefined);
     publishChains.set(key, tail);
@@ -500,6 +549,8 @@ export function createChatPipelineController(services: BackendServices, engine: 
         return;
       }
       if (attempt >= publishMaxAttempts) {
+        // Never restart a guarded projection later without its swipe/story check.
+        if (card) return;
         log("warn", "Gave up updating the illustrated message (still streaming, or the host write failed); retrying when a generation in the chat ends.", { chatId, planKey });
         const keys = stalePublishes.get(chatId) ?? new Set<string>();
         stalePublishes.set(chatId, keys.add(planKey));
@@ -509,7 +560,7 @@ export function createChatPipelineController(services: BackendServices, engine: 
         attempt: attempt + 1,
         timer: setTimeout(() => {
           publishRetries.delete(retryKey);
-          void publish(chatId, planKey, entry.attempt)
+          void publish(chatId, planKey, entry.attempt, card)
             .then((r) => r === "published" && emitChanged(chatId, [planKey]))
             .catch((e) => log("warn", "Illustration publish retry failed", toRpcError(e)));
         }, publishDelays[attempt] ?? publishDelays.at(-1)!),
@@ -544,120 +595,106 @@ export function createChatPipelineController(services: BackendServices, engine: 
    * Publish after History and continuity are committed: a host write failure is retried in the background and does not
    * turn the committed run into a failure (AM writes both in one transaction, so it never has a committed-but-unpublished state).
    */
-  const publishCommitted = (chatId: string, planKey: string): Promise<PublishResult | "failed"> =>
-    publish(chatId, planKey).catch((e) => {
+  const publishCommitted = (chatId: string, planKey: string, card?: CardCommit): Promise<PublishResult | "failed"> =>
+    publish(chatId, planKey, 0, card).catch((e) => {
       log("warn", "The illustrated message could not be updated; retrying in the background.", toRpcError(e));
       return "failed" as const;
     });
 
-  /* ---------------------------------------------------------------- message job (AM `Or` 173414 + `ur` 173361) */
+  /* ---------------------------------------------------------------- simultaneous chat analysis & streaming (AM 0.9.94) */
 
-  // Only the opening gap is speculative. Keep the plan, history and host message
-  // untouched until Lumiverse confirms the target swipe and its text.
-  interface Opening {
-    id: string;
-    messageId: string;
-    text: string;
-    prefix: string;
-    lastSeq: number;
-    controller: AbortController;
-    timer: ReturnType<typeof setTimeout>;
-    task?: Promise<GenerateMessageResult | undefined>;
-    configKey?: string;
-  }
-  const streams = new Map<string, Opening>();
-  function stopOpening(chatId: string, id?: string) {
-    const s = streams.get(chatId);
-    if (!s || (id && s.id !== id)) return;
-    streams.delete(chatId);
-    clearTimeout(s.timer);
-    s.controller.abort();
-  }
-  async function renderOpening(chatId: string, s: Opening) {
-    const signal = s.controller.signal;
-    const [config, settings, active] = await Promise.all([
-      services.storage.loadConfig(), services.storage.loadChatImageGenerationSettings(), services.sources.getActiveChat(),
-    ]);
-    if (signal.aborted || !settings.autoGenerationEnabled || settings.analysisMode !== "single" ||
-        settings.countPolicy.mode !== "fixed" || config.image.provider !== "comfyui" ||
-        (config as { enabled?: boolean }).enabled === false || (active && active.chatId !== chatId)) return;
-    s.configKey = JSON.stringify([config.image, settings]);
-    const [chat, messages, chatData] = await Promise.all([getChat(chatId), loadMessages(services.host, chatId), services.storage.loadChatData(chatId)]);
-    const { index: target, view } = findMessage(messages, s.messageId);
-    if (!view || view.role !== "assistant" || view.swipeId !== 0 || view.content.trim() || signal.aborted) return;
-    // The opening would be drawn for text that Hone is about to rewrite.
-    if (expectsHone(messages, target)) return;
-    const historyId = toHistoryMessageId(view.id, 0);
-    const planKey = illustrationMessageKey(historyId);
-    if (messageBusy(chatId, planKey) || messageLocked(chatId, view.id, planKey)) return;
-    messages[target] = { ...view, content: s.prefix, swipes: [s.prefix] };
-    const characterId = await speakingCharacterId(services, chat, view);
-    const document = await services.storage.loadCharacterDocument(characterId);
-    const built = messageSlots(planKey, s.prefix, nativeDetectorsFor(characterId, "", document));
-    const first = built.slots[0];
-    if (!first || first.index !== 0 || signal.aborted) return;
-    const countPolicy = fixedCountPolicy(1);
-    const staged = new Set<string>();
-    signal.addEventListener("abort", () => {
-      if (!staged.size) return;
-      // A completed speculative image may already be in the provider store.
-      // Never remove a result referenced by a committed history entry.
-      void services.storage.loadChatData(chatId)
-        .then(doc => cleanupImages(chatId, [...staged].map(imageId => ({ imageId, assetName: "opening:" + s.id })), doc.history))
-        .catch(e => log("warn", "Opening image cleanup failed", toRpcError(e)));
-    }, { once: true });
-    const result = await generateMessageIllustrations(
-      { services, engine, ...(options.getModules ? { getModules: options.getModules } : {}), replayOutfits },
-      {
-        chatId, chat, messages, target, swipeIndex: 0, historyId, planKey, clean: built.clean,
-        slots: [first], countPolicy, attemptKind: "automatic", automatic: true,
-        revisionId: "opening:" + s.id, existingEntries: [], deletedSlotIndices: [],
-        jobId: "opening:" + s.id, activityLabel: "Chat", config, settings: { ...settings, countPolicy },
-        onPreviews: frames => { for (const frame of frames) if (frame.imageId) staged.add(frame.imageId); },
-        chatData, signal, assertTarget: async () => { if (signal.aborted || disposed) throw new DOMException("Cancelled", "AbortError"); },
+  const streamingJobs = new Map<string, GenerationJobSnapshot>();
+
+  const streamingJobSnapshot = (turn: ActiveChatAnalysisTurn): GenerationJobSnapshot => {
+    const jobId = `stream:${turn.generationId}`;
+    const messageKey = turn.messageId ? illustrationMessageKey(toHistoryMessageId(turn.messageId, turn.swipeIndex)) : `stream:${turn.generationId}`;
+    const ranged = turn.countPolicy.mode === "range";
+    const progress = turn.progress
+      ? streamingPreviewProgress(turn.progress, ranged)
+      : turn.streamGap
+        ? { label: "Waiting for saved reply", labelKo: "저장된 응답 대기", fraction: 0.04 }
+        : turn.streamText
+          ? { label: "Receiving reply", labelKo: "응답 수신 중", fraction: 0.04 }
+          : phaseProgress("waiting-chat");
+    const previews = [...turn.previewFrames.values()].sort((a, b) => a.slotIndex - b.slotIndex);
+    return {
+      jobId,
+      chatId: turn.chatId,
+      messageKey,
+      attemptKind: "automatic",
+      status: "running",
+      phase: turn.progress ? "streaming-preview" : "waiting-chat",
+      progress,
+      requestedCount: turn.progress?.limit ?? turn.countPolicy.max,
+      completedSlots: turn.progress?.completed ?? 0,
+      failedSlots: turn.progress?.failed ?? 0,
+      canRetry: false,
+      canRestart: false,
+      ...(turn.suppressNativeAssets ? { suppressNativeAssets: true } : {}),
+      ...(previews.length ? { previews } : {}),
+    };
+  };
+
+  const emitStreamingJob = (turn: ActiveChatAnalysisTurn) => {
+    if (disposed) return;
+    const snap = streamingJobSnapshot(turn);
+    streamingJobs.set(turn.generationId, snap);
+    services.events.emit("generation.progress", jsonClone(snap));
+  };
+
+  const clearStreamingJob = (generationId: string, result: GenerationResultKind = "cancelled") => {
+    const existing = streamingJobs.get(generationId);
+    if (!existing) return;
+    streamingJobs.delete(generationId);
+    services.events.emit("generation.finished", {
+      jobId: existing.jobId,
+      chatId: existing.chatId,
+      messageKey: existing.messageKey,
+      result,
+    });
+  };
+
+  const chatAnalysis = createChatAnalysisManager({
+    services,
+    engine,
+    ...(options.getModules ? { getModules: options.getModules } : {}),
+    callbacks: {
+      onWaitingChat: (turn) => emitStreamingJob(turn),
+      onPreviewProgress: (turn) => emitStreamingJob(turn),
+      onPreviewCancelled: (turn) => clearStreamingJob(turn.generationId, "cancelled"),
+      cleanupPreviewImages: async (chatId, imageIds) => {
+        if (!imageIds.length) return;
+        const doc = await services.storage.loadChatData(chatId);
+        await cleanupImages(
+          chatId,
+          imageIds.map((imageId) => ({ imageId, assetName: `stream-preview:${imageId}` })),
+          doc.history,
+        );
       },
-    );
-    if (!signal.aborted && !result.cancelled && !result.error && result.entries.length === 1 && result.records.length === 1) return result;
-  }
+    },
+  });
 
-  function streamEvent(event: string, payload: Record<string, unknown>, chatId: string) {
-    const id = str(payload.generationId);
-    if (disposed || !chatId || !id) return;
-    if (event === "GENERATION_STARTED") {
-      if (payload.backgroundSwipe) return;
-      stopOpening(chatId);
-      if (str(payload.generationType) && payload.generationType !== "normal") return;
-      streams.set(chatId, { id, messageId: str(payload.targetMessageId), text: "", prefix: "", lastSeq: -1,
-        controller: new AbortController(), timer: setTimeout(() => stopOpening(chatId, id), STREAM_WAIT_MAX_MS) });
-      return;
-    }
-    const s = streams.get(chatId);
-    if (!s || s.id !== id || s.task) return;
-    if (event === "GENERATION_IN_PROGRESS") s.messageId ||= str(payload.targetMessageId);
-    else {
-      if (payload.type === "reasoning" || typeof payload.token !== "string") return;
-      if (typeof payload.seq === "number" && payload.seq <= s.lastSeq) return;
-      if (typeof payload.seq === "number") s.lastSeq = payload.seq;
-      if (typeof payload.offset === "number" && payload.offset !== s.text.length) return stopOpening(chatId, id);
-      s.text += payload.token;
-    }
-    if (s.text.length > 16384 || /<(?:think|reasoning|analysis)\b/i.test(s.text)) return stopOpening(chatId, id);
-    if (!s.messageId) return;
-    const text = s.text.trimStart();
-    const gaps = text.matchAll(/\r?\n[ \t]*\r?\n(?:[ \t]*\r?\n)*/gu);
-    gaps.next();
-    const second = gaps.next().value;
-    if (!second) return;
-    s.prefix = text.slice(0, second.index).trimEnd();
-    if (s.prefix.length < 40) return stopOpening(chatId, id);
-    s.task = renderOpening(chatId, s).catch((e) => {
-      if (!s.controller.signal.aborted) log("warn", "Opening illustration deferred to final reply", toRpcError(e));
-      return undefined;
+  type SettledChatAnalysis = Extract<SettleReplyResult, { status: "settled" }>;
+
+  // AM 0.9.94 carries the selected images into the continued revision. Only the
+  // appended positions go through the image provider. Never revive deleted slots
+  // or copy entries from a different swipe/revision if the reader changed pages.
+  function carriedEntries(plan: IllustrationPlan, continuation: StoredChatAnalysisContinuation) {
+    const prior = plan.revisions.find((r) => r.revisionId === continuation.revisionId);
+    if (!prior || plan.activeRevisionId !== prior.revisionId || plan.messageId !== continuation.messageId)
+      throw new RpcFailure(labelError("conflict", PIPELINE_TEXT.continuationChanged));
+    const slots = new Map(plan.slots.map((slot) => [slot.index, slot]));
+    const incoming = new Set(continuation.newSlots);
+    return prior.entries.map((entry) => {
+      const slot = slots.get(entry.slotIndex);
+      if (!slot || incoming.has(entry.slotIndex)) throw new RpcFailure(labelError("conflict", PIPELINE_TEXT.continuationChanged));
+      return { ...entry, slotId: slot.slotId, sourceImageToken: slot.sourceImageToken };
     });
   }
 
   interface RunOptions {
-    opening?: Opening;
+    chatAnalysisSettled?: SettledChatAnalysis;
+    chatAnalysisError?: RpcError;
     automatic: boolean;
     attemptKind?: AttemptKind;
     countPolicy?: CountPolicy;
@@ -727,6 +764,18 @@ export function createChatPipelineController(services: BackendServices, engine: 
     return undefined;
   };
 
+  /** Stops a settled simultaneous batch that no run will use, and removes its preview images. */
+  const dropSettled = (chatId: string, settled: SettledChatAnalysis) => {
+    settled.chatArt?.early?.cancel();
+    const imageIds = [...settled.previewImageIds];
+    settled.batch?.cancel();
+    if (!imageIds.length) return;
+    void services.storage
+      .loadChatData(chatId)
+      .then((doc) => cleanupImages(chatId, imageIds.map((imageId) => ({ imageId, assetName: `stream-preview:${imageId}` })), doc.history))
+      .catch((e) => log("warn", "Unused streaming preview cleanup failed", toRpcError(e)));
+  };
+
   /** Waits for Hone's rewrite of the reply where Hone is in use. false: the run is over (cancelled, or the user swiped away). */
   const honeSettled = async (job: JobRecord): Promise<boolean> => {
     const { chatId, messageId, swipeIndex } = job.target;
@@ -754,6 +803,7 @@ export function createChatPipelineController(services: BackendServices, engine: 
     const historyId = toHistoryMessageId(messageId, swipeIndex);
     const planKey = job.planKey;
     const skey = k(chatId, planKey);
+    cardCommits.delete(skey);
     const signal = job.controller.signal;
     let sourceEdited = false;
     const stopped = (): Outcome => (sourceEdited && !signal.aborted ? { kind: "edited" } : { kind: "cancelled" });
@@ -772,9 +822,21 @@ export function createChatPipelineController(services: BackendServices, engine: 
         if (shown && shown.swipeId !== swipeIndex) return { kind: "cancelled" };
       }
     }
-    if (opts.automatic && !job.honeWaited) {
+    if (opts.automatic && !opts.chatAnalysisError && !job.honeWaited) {
       job.honeWaited = true;
-      if (!(await honeSettled(job))) return { kind: "cancelled" };
+      const settled = opts.chatAnalysisSettled;
+      if (!(await honeSettled(job))) {
+        if (settled) dropSettled(chatId, settled);
+        return { kind: "cancelled" };
+      }
+      if (settled) {
+        const { view: shown } = findMessage(await loadMessages(services.host, chatId), messageId);
+        const text = shown ? swipeContent(shown, swipeIndex) : null;
+        if (text !== null && !simultaneousStory(settled.source, settled.detectors)(cleanMessageContent(text))) {
+          dropSettled(chatId, settled);
+          return { kind: "edited" };
+        }
+      }
     }
     const config = await services.storage.loadConfig();
     const chat = await getChat(chatId);
@@ -802,7 +864,8 @@ export function createChatPipelineController(services: BackendServices, engine: 
     // AM `Sr` 179620: the restart's own preparation, else a retry's remembered one, else (undefined) this run's config.
     const analysisConfig = opts.revision ? undefined : (opts.analysisConfig ?? memory?.analysisConfig);
     const runSettings: ChatImageGenerationSettings = opts.countPolicy ? { ...settings, countPolicy: opts.countPolicy } : settings;
-    const split = runSettings.analysisMode === "split" && !opts.revision;
+    const chatModeRun = !!opts.chatAnalysisSettled || (opts.automatic && runSettings.illustrationSource === "chat");
+    const split = !chatModeRun && runSettings.analysisMode === "split" && !opts.revision;
     const countPolicy = split ? fixedCountPolicy(runSettings.splitAnalysis.totalCount ?? 1) : runSettings.countPolicy;
     if (attemptKind !== "retry") {
       const kept = retryMemory.get(skey);
@@ -847,13 +910,27 @@ export function createChatPipelineController(services: BackendServices, engine: 
     }
 
     try {
+      if (opts.chatAnalysisError) {
+        const failedPlan: IllustrationPlan = { ...plan, status: "error", error: opts.chatAnalysisError.message, updatedAt: now() };
+        await savePlan(chatId, failedPlan);
+        throw new RpcFailure(opts.chatAnalysisError);
+      }
       const characterId = await speakingCharacterId(services, chat, view);
       const document = await services.storage.loadCharacterDocument(characterId);
       const visibility = resolveEffectiveConfig(config, { characterId, document }).nativeAssetVisibility;
-      const detectors = nativeDetectorsFor(characterId, "", document);
-      const built = messageSlots(planKey, content, detectors);
-      const slots = built.slots.map((s) => ({ ...s }));
-      const assertTarget = targetGuard(job.target, { clean: built.clean, slots, detectors, onEdited: () => { sourceEdited = true; } });
+      const detectors = opts.chatAnalysisSettled?.detectors ?? nativeDetectorsFor(characterId, "", document);
+      const retryStoredCheck =
+        attemptKind === "retry" && !opts.revision && !opts.chatAnalysisSettled
+          ? await chatAnalysis.loadStoredAnalysis(chatId, historyId, messageSlots(planKey, content, detectors, true).slots)
+          : null;
+      const useChatAnalysis = !!opts.chatAnalysisSettled || !!retryStoredCheck;
+      const includeEnd =
+        useChatAnalysis ||
+        chatModeRun ||
+        errorRevision?.endSlotIndex !== undefined ||
+        revisionTarget?.endSlotIndex !== undefined;
+      const built = messageSlots(planKey, content, detectors, includeEnd);
+      const slots = (opts.chatAnalysisSettled?.slots.length ? opts.chatAnalysisSettled.slots : built.slots).map((s) => ({ ...s }));
       const revisionSlot = opts.revision ? slots.find((s) => s.slotId === opts.revision!.slotId) : undefined;
       if (opts.revision && !revisionSlot) throw new RpcFailure(labelError("conflict", PIPELINE_TEXT.noSlots));
       const updateCount = opts.automatic || attemptKind === "initial" || attemptKind === "reroll" || (attemptKind === "retry" && !analyzerDone);
@@ -862,90 +939,116 @@ export function createChatPipelineController(services: BackendServices, engine: 
       if (!slots.length) throw new RpcFailure(labelError("bad-request", PIPELINE_TEXT.noSlots, { retryable: false }));
       const requestedCount = opts.revision ? 1 : plan.requestedCount;
       job.snapshot.requestedCount = requestedCount;
-      setPhase(job, "analyzing-preset", { imageCount: requestedCount });
+      const settled = opts.chatAnalysisSettled;
+      const sameStory = settled && simultaneousStory(settled.source, detectors);
+      // Text added after the planned gaps (another extension's status block) leaves every gap where it was.
+      const sameGaps = (clean: string) => {
+        const current = messageSlots(planKey, clean, detectors, includeEnd).slots;
+        return slots.every((slot, i) => current[i]?.beforeText === slot.beforeText);
+      };
+      if (settled && visibility === "hidden") job.snapshot.suppressNativeAssets = true;
+      if (settled?.previewFrames.length) {
+        job.snapshot.previews = settled.previewFrames.map((f) => ({ ...f }));
+        job.snapshot.completedSlots = settled.previewFrames.filter((f) => f.imageId).length;
+      }
+      setPhase(job, useChatAnalysis ? "generating" : "analyzing-preset", { imageCount: requestedCount });
       const hasEntries = plan.entries.length > 0 || plan.revisions.some((r) => r.entries.length > 0);
       const activityLabel = opts.automatic ? (hasEntries ? "Regenerate" : "Chat") : attemptKind === "initial" ? "Previous" : "Regenerate";
-      const opening = opts.automatic ? opts.opening : undefined;
-      let first: GenerateMessageResult | undefined;
-      if (opening?.task && opening.messageId === messageId && swipeIndex === 0 &&
-          opening.configKey === JSON.stringify([config.image, runSettings]) &&
-          content.trimStart().startsWith(opening.prefix) && /^(?:[ \t]*\r?\n[ \t]*\r?\n|\s*$)/u.test(content.trimStart().slice(opening.prefix.length)) && !signal.aborted) {
-        const cancel = () => opening.controller.abort();
-        signal.addEventListener("abort", cancel, { once: true });
-        try { first = await opening.task; } finally { signal.removeEventListener("abort", cancel); }
-        const slot = slots[0];
-        if (first && slot && first.entries[0]?.slotId === slot.slotId && !signal.aborted) {
-          await assertTarget();
-          first.records = first.records.map((r) => ({ ...r, revisionId }));
-          const entry = first.entries[0]!;
-          job.snapshot.previews = [{ slotId: slot.slotId, slotIndex: slot.index, before: slot.beforeText.slice(-120),
-            after: slot.afterText.slice(0, 120), width: entry.width || 1024, height: entry.height || 1024, imageId: first.records[0]!.imageId }];
-          job.snapshot.completedSlots = 1;
-          emitProgress(job);
-        } else first = undefined;
-      } else opening?.controller.abort();
-      const offset = first ? 1 : 0;
-      const remaining = Math.min(requestedCount, slots.length) - offset;
-      let result: GenerateMessageResult = first && remaining === 0 ? first : await generateMessageIllustrations(
-        { services, engine, ...(options.getModules ? { getModules: options.getModules } : {}), replayOutfits },
-        {
-          chatId,
-          chat,
-          messages,
-          target,
-          swipeIndex,
-          historyId,
-          planKey,
-          clean: built.clean,
-          slots: revisionSlot ? [revisionSlot] : slots.slice(offset),
-          countPolicy: opts.revision ? fixedCountPolicy(1) : first ? fixedCountPolicy(remaining) : plan.countPolicy,
-          attemptKind,
-          automatic: opts.automatic,
-          revisionId,
-          existingEntries,
-          deletedSlotIndices: attemptKind === "retry" ? (plan.revisions.find((r) => r.revisionId === revisionId)?.deletedSlotIndices ?? []) : [],
-          ...(split
-            ? { splitAnalysis: { totalCount: countPolicy.max, batchSize: runSettings.splitAnalysis.batchSize, retries: config.runtime.generationAutoRetryCount, revision: revisionId } }
-            : {}),
-          ...(opts.revision ? { revision: opts.revision } : {}),
-          ...(analysisConfig !== undefined ? { analysisConfig } : {}),
-          jobId: job.snapshot.jobId,
-          activityLabel,
-          config,
-          settings: runSettings,
-          chatData: doc0,
-          signal,
-          assertTarget,
-          onPhase: (phase, detail) => setPhase(job, phase as GenerationPhase, { imageIndex: detail.imageIndex === undefined ? undefined : detail.imageIndex + offset, imageCount: detail.imageCount === undefined ? requestedCount : detail.imageCount + offset, providerStage: detail.providerStage }),
-          onPreviews: (updates) => {
-            if (signal.aborted || opts.revision) return;
-            const frames = new Map(job.snapshot.previews?.map((p) => [p.slotId, p]));
-            for (const update of updates) {
-              const old = frames.get(update.slotId);
-              if (old?.imageId && !update.imageId) continue;
-              frames.set(update.slotId, { ...update, width: update.width || old?.width || 1024, height: update.height || old?.height || 1024 });
-            }
-            job.snapshot.previews = [...frames.values()].sort((a, b) => a.slotIndex - b.slotIndex);
-            job.snapshot.completedSlots = job.snapshot.previews.filter((p) => p.imageId).length;
-            emitProgress(job);
+      const committedImageIds = new Set<string>();
+      const effectiveChatAnalysis = settled?.analysis ?? retryStoredCheck?.analysis;
+      // A partial retry already owns a revision containing its inherited pictures.
+      const continuation = !errorRevision ? settled?.continuation ?? retryStoredCheck?.continuation : undefined;
+      // A directed preview can still own a planner request the final job is
+      // awaiting. Stop that request immediately, before waiting for cleanup.
+      const cancelPreview = () => {
+        settled?.chatArt?.early?.cancel();
+        settled?.batch?.cancel();
+      };
+      const sharedPlanning = settled?.batch && (settled.chatArt?.checks || settled.chatArt?.frames);
+      let result: GenerateMessageResult;
+      try {
+        if (sharedPlanning) {
+          signal.throwIfAborted();
+          signal.addEventListener("abort", cancelPreview, { once: true });
+        }
+        if (continuation) carriedEntries(plan, continuation);
+        result = await generateMessageIllustrations(
+          { services, engine, ...(options.getModules ? { getModules: options.getModules } : {}), replayOutfits },
+          {
+            chatId,
+            chat,
+            messages,
+            target,
+            swipeIndex,
+            historyId,
+            planKey,
+            clean: built.clean,
+            slots: revisionSlot ? [revisionSlot] : slots,
+            countPolicy: opts.revision ? fixedCountPolicy(1) : plan.countPolicy,
+            attemptKind,
+            automatic: opts.automatic,
+            revisionId,
+            existingEntries,
+            deletedSlotIndices: attemptKind === "retry" ? (plan.revisions.find((r) => r.revisionId === revisionId)?.deletedSlotIndices ?? []) : [],
+            ...(split
+              ? { splitAnalysis: { totalCount: countPolicy.max, batchSize: runSettings.splitAnalysis.batchSize, retries: config.runtime.generationAutoRetryCount, revision: revisionId } }
+              : {}),
+            ...(opts.revision ? { revision: opts.revision } : {}),
+            ...(effectiveChatAnalysis ? { chatAnalysis: effectiveChatAnalysis } : {}),
+            ...(settled?.chatArt && { chatArt: settled.chatArt }),
+            ...(settled?.batch ? { streamingImages: { batch: settled.batch, preview: false, collectResults: false, scopeKey: settled.scopeKey } } : {}),
+            nativeAssetDetectors: detectors,
+            onImageCommitted: (imageId) => committedImageIds.add(imageId),
+            ...(settled?.analysisConfig !== undefined ? { analysisConfig: settled.analysisConfig } : analysisConfig !== undefined ? { analysisConfig } : {}),
+            jobId: job.snapshot.jobId,
+            activityLabel,
+            config,
+            settings: runSettings,
+            chatData: doc0,
+            signal,
+            assertTarget: targetGuard(job.target, settled?.source ?? built.clean, sameStory ?? sameGaps, () => { sourceEdited = true; }),
+            onPhase: (phase, detail) => setPhase(job, phase as GenerationPhase, { imageIndex: detail.imageIndex, imageCount: detail.imageCount ?? requestedCount, providerStage: detail.providerStage }),
+            onPreviews: (updates) => {
+              if (signal.aborted || opts.revision) return;
+              const frames = new Map(job.snapshot.previews?.map((p) => [p.slotId, p]));
+              for (const update of updates) {
+                const old = frames.get(update.slotId);
+                if (old?.imageId && !update.imageId) continue;
+                if (update.imageId) for (const [id, frame] of frames) {
+                  if (id !== update.slotId && frame.imageId === update.imageId) frames.delete(id);
+                }
+                frames.set(update.slotId, { ...update, width: update.width || old?.width || 1024, height: update.height || old?.height || 1024 });
+              }
+              job.snapshot.previews = [...frames.values()].sort((a, b) => a.slotIndex - b.slotIndex);
+              job.snapshot.completedSlots = job.snapshot.previews.filter((p) => p.imageId).length;
+              emitProgress(job);
+            },
+            onResolvedCount: (n) => {
+              job.snapshot.requestedCount = n;
+            },
+            onJevSelection: (selection) => {
+              job.snapshot.jevSelection = selection;
+              emitProgress(job);
+            },
+            onRetryErrors: (errors, imageRetry) => {
+              setRetryErrors(job, { engine: errors });
+              if (imageRetry) job.snapshot.progress = { ...job.snapshot.progress, retry: imageRetry, retryCount: `${imageRetry.attempt}/${imageRetry.total}` };
+              emitProgress(job);
+            },
           },
-          onResolvedCount: (n) => {
-            job.snapshot.requestedCount = n + offset;
-          },
-          onJevSelection: (selection) => {
-            job.snapshot.jevSelection = selection;
-            emitProgress(job);
-          },
-          onRetryErrors: (errors, imageRetry) => {
-            setRetryErrors(job, { engine: errors });
-            if (imageRetry) job.snapshot.progress = { ...job.snapshot.progress, retry: imageRetry, retryCount: `${imageRetry.attempt}/${imageRetry.total}` };
-            emitProgress(job);
-          },
-        },
-      );
-      if (first && result !== first) {
-        result = { ...result, entries: [...first.entries, ...result.entries], records: [...first.records, ...result.records],
-          assetHints: [...first.assetHints, ...result.assetHints], resolvedCount: result.resolvedCount + 1 };
+        );
+      } finally {
+        if (sharedPlanning) signal.removeEventListener("abort", cancelPreview);
+        cancelPreview();
+        if (settled?.previewImageIds.size) {
+          const unused = [...settled.previewImageIds].filter((id) => !committedImageIds.has(id));
+          if (unused.length) {
+            void services.storage
+              .loadChatData(chatId)
+              .then((doc) => cleanupImages(chatId, unused.map((imageId) => ({ imageId, assetName: `stream-preview:${imageId}` })), doc.history))
+              .catch((e) => log("warn", "Unused streaming preview cleanup failed", toRpcError(e)));
+          }
+        }
       }
       const kept = retryMemory.get(skey);
       if (kept && result.error && result.analyzerCompleted) kept.analyzerCompleted = true;
@@ -972,8 +1075,13 @@ export function createChatPipelineController(services: BackendServices, engine: 
         const base = reconcilePlanWithTree(plan, doc.history);
         // The revision this run adds to, as it is now: entries picked and slots deleted while the run was in flight are kept.
         const current = base.revisions.find((r) => r.revisionId === revisionId);
-        const merged = revisionTarget || attemptKind === "retry" ? mergeEntries(current?.entries ?? revisionTarget?.entries ?? existingEntries, result.entries) : result.entries;
-        const resolved = revisionTarget ? Math.min(base.slots.length, distinctSlotCount(merged)) : Math.min(base.slots.length, Math.max(1, result.resolvedCount));
+        const retained = continuation ? carriedEntries(base, continuation) : [];
+        const merged = continuation
+          ? mergeEntries(retained, result.entries)
+          : revisionTarget || attemptKind === "retry"
+            ? mergeEntries(current?.entries ?? revisionTarget?.entries ?? existingEntries, result.entries)
+            : result.entries;
+        const resolved = Math.min(base.slots.length, revisionTarget ? distinctSlotCount(merged) : retained.length + Math.max(1, result.resolvedCount));
         // A retry's resolved count includes the revision's deleted slots (generate.ts skips them), which stay empty.
         const deleted = (current?.deletedSlotIndices ?? []).filter((i) => !merged.some((e) => e.slotIndex === i)).length;
         const missing = Math.max(0, resolved - distinctSlotCount(merged) - deleted);
@@ -989,13 +1097,46 @@ export function createChatPipelineController(services: BackendServices, engine: 
           }
         }
         const createdAt = now();
+        const lastSlot = base.slots.at(-1);
+        const endSlotIndex =
+          lastSlot?.atEnd && merged.some((e) => e.slotIndex === lastSlot.index)
+            ? lastSlot.index
+            : current?.endSlotIndex;
         let next: IllustrationPlan;
         const patchRevision = (id: string, patch: Partial<IllustrationPlanRevision>) => base.revisions.map((r) => (r.revisionId === id ? { ...r, ...patch } : r));
         if (current && attemptKind === "retry") {
           // The retried revision stays active even if the pager moved meanwhile, so its images and checkpoint land on it.
-          next = { ...base, status, requestedCount: resolved, entries: merged, assetHints, revisions: patchRevision(revisionId, { requestedCount: resolved, status, entries: merged, error: errorText }), activeRevisionId: revisionId, error: errorText };
+          next = {
+            ...base,
+            status,
+            requestedCount: resolved,
+            entries: merged,
+            assetHints,
+            revisions: patchRevision(revisionId, {
+              requestedCount: resolved,
+              status,
+              entries: merged,
+              error: errorText,
+              ...(endSlotIndex !== undefined ? { endSlotIndex } : {}),
+            }),
+            activeRevisionId: revisionId,
+            error: errorText,
+          };
         } else if (current && revisionTarget) {
-          next = { ...base, status, entries: merged, assetHints, revisions: patchRevision(revisionId, { status, entries: merged, error: errorText }), activeRevisionId: revisionId, error: errorText };
+          next = {
+            ...base,
+            status,
+            entries: merged,
+            assetHints,
+            revisions: patchRevision(revisionId, {
+              status,
+              entries: merged,
+              error: errorText,
+              ...(endSlotIndex !== undefined ? { endSlotIndex } : {}),
+            }),
+            activeRevisionId: revisionId,
+            error: errorText,
+          };
         } else if (!merged.length) {
           next = { ...base, status, requestedCount: resolved, assetHints, error: errorText };
         } else {
@@ -1005,7 +1146,19 @@ export function createChatPipelineController(services: BackendServices, engine: 
             requestedCount: resolved,
             entries: merged,
             assetHints,
-            revisions: [...base.revisions, { revisionId, parentRevisionId, requestedCount: Math.max(1, resolved), status, entries: merged, error: errorText, createdAt }],
+            revisions: [
+              ...base.revisions,
+              {
+                revisionId,
+                parentRevisionId,
+                requestedCount: Math.max(1, resolved),
+                status,
+                entries: merged,
+                error: errorText,
+                createdAt,
+                ...(endSlotIndex !== undefined ? { endSlotIndex } : {}),
+              },
+            ],
             activeRevisionId: revisionId,
             error: errorText,
           };
@@ -1028,7 +1181,9 @@ export function createChatPipelineController(services: BackendServices, engine: 
         await updateSidecar(services.storage, chatId, (s) => {
           for (const r of result.records) s.records[r.entryId] = r;
         }, written.history).catch((e) => log("warn", "Generation records could not be saved", toRpcError(e)));
-      const published = await publishCommitted(chatId, planKey);
+      const card = sameStory && finalPlan.activeRevisionId && finalPlan.entries.length
+        ? rememberCard(skey, finalPlan.activeRevisionId, sameStory) : undefined;
+      const published = await publishCommitted(chatId, planKey, card);
       if (published === "missing") log("warn", "The illustrated message could not be resolved for publishing.", { chatId, planKey });
       emitChanged(chatId, [planKey]);
       if (finalPlan.status === "complete") {
@@ -1092,7 +1247,8 @@ export function createChatPipelineController(services: BackendServices, engine: 
           emitProgress(job);
           log("info", "The message text changed; the automatic illustration starts over on the new text.", { chatId: job.target.chatId, planKey: job.planKey });
           await sleep(EDITED_SETTLE_MS, job.controller.signal);
-          current = { ...current, opening: undefined };
+          // A plan written into the original reply no longer fits: the separate analyzer reads the new text.
+          if (current.chatAnalysisSettled) current = { ...current, chatAnalysisSettled: undefined, settings: { ...(await services.storage.loadChatImageGenerationSettings()), illustrationSource: "separate" } };
           continue;
         }
         if (outcome.kind === "blocked") return finishJob(job, "blocked", "error", outcome.error);
@@ -1821,6 +1977,7 @@ export function createChatPipelineController(services: BackendServices, engine: 
         .filter((m) => m.parsed?.messageId === messageId && m.parsed.swipeIndex >= swipe);
       for (const m of shifted) await publish(chatId, m.key).catch((e) => log("warn", "Re-bake after swipe deletion failed", toRpcError(e)));
     }
+    await chatAnalysis.clearForMessage(chatId, messageId, swipe);
     emitChanged(chatId, []);
   };
 
@@ -1829,23 +1986,30 @@ export function createChatPipelineController(services: BackendServices, engine: 
     tracker.ended(payload);
     republishStale(str(payload.chatId));
     const chatId = str(payload.chatId);
-    const stream = streams.get(chatId);
-    const opening = stream && stream.id === str(payload.generationId) ? stream : undefined;
-    if (opening) {
-      streams.delete(chatId);
-      clearTimeout(opening.timer);
-    }
+    const generationId = str(payload.generationId);
+    let settled: SettleReplyResult = { status: "not-active" };
     let adopted = false;
     try {
-      if (disposed || payload.error) return;
+      if (disposed || payload.error) {
+        if (generationId) chatAnalysis.onHostEvent("GENERATION_STOPPED", payload, chatId);
+        return;
+      }
       const messageId = str(payload.messageId);
       if (!chatId || !messageId) return;
-      if (!AUTO_GENERATION_TYPES.has(str(payload.generationType).toLowerCase())) return;
+      const genType = str(payload.generationType).toLowerCase();
+      const allowContinue = genType === "continue" && chatAnalysis.hasActiveTurn(chatId, generationId);
+      if (!AUTO_GENERATION_TYPES.has(genType) && !allowContinue) return;
       const [settings, config] = await Promise.all([services.storage.loadChatImageGenerationSettings(), services.storage.loadConfig()]);
-      if (!settings.autoGenerationEnabled || (config as { enabled?: boolean }).enabled === false) return;
+      if (!settings.autoGenerationEnabled || (config as { enabled?: boolean }).enabled === false) {
+        if (generationId) chatAnalysis.onHostEvent("GENERATION_STOPPED", payload, chatId);
+        return;
+      }
       // AM 215831: no automatic illustration for a chat the user has left (unknown active chat: go ahead).
       const active = await services.sources.getActiveChat();
-      if (active && active.chatId !== chatId) return;
+      if (active && active.chatId !== chatId) {
+        if (generationId) chatAnalysis.onHostEvent("GENERATION_STOPPED", payload, chatId);
+        return;
+      }
       // A message / swipe deletion in flight moves this chat's keys: read the message once it is done.
       await dropsSettled(chatId);
       const messages = await loadMessages(services.host, chatId);
@@ -1854,41 +2018,109 @@ export function createChatPipelineController(services: BackendServices, engine: 
       const target = { chatId, messageId, swipeIndex: view.swipeId };
       const planKey = illustrationMessageKey(toHistoryMessageId(messageId, view.swipeId));
       if (messageBusy(chatId, planKey) || messageLocked(chatId, messageId, planKey)) return;
-      const job = startMessageJob(target, planKey, { automatic: true, opening });
-      if (opening) {
-        adopted = true;
-        void job.done?.then(() => opening.controller.abort(), () => opening.controller.abort());
+
+      settled = await chatAnalysis.settleReply({
+        chatId,
+        generationId,
+        messageId,
+        swipeIndex: view.swipeId,
+        content: view.content,
+        generationType: genType,
+      });
+      if (settled.status === "discarded") return;
+      // Older hosts can omit the ID on ENDED. Retire the exact turn
+      // selected under the message and swipe checks in settleReply.
+      const streamId = settled.status === "settled" ? settled.generationId : generationId;
+      if (streamId) clearStreamingJob(streamId, "completed");
+
+      if (settings.illustrationSource === "chat") {
+        if (settled.status === "settled") {
+          adopted = true;
+          startMessageJob(target, planKey, { automatic: true, chatAnalysisSettled: settled });
+          return;
+        }
+        if (settled.status === "missing" || settled.status === "error") {
+          startMessageJob(target, planKey, { automatic: true, chatAnalysisError: settled.error });
+          return;
+        }
+        // No active intercepted turn was recorded (e.g. host skipped interceptor) -> report AM ej_94 cleanly.
+        startMessageJob(target, planKey, {
+          automatic: true,
+          chatAnalysisError: labelError("provider-error", PIPELINE_TEXT.missingChatAnalysis, { retryable: false }),
+        });
+        return;
       }
+
+      startMessageJob(target, planKey, { automatic: true });
     } catch (e) {
       log("error", "Automatic illustration generation failed", toRpcError(e));
     } finally {
-      if (!adopted) opening?.controller.abort();
+      // Drop unclaimed starts and turns on early exit (deleted/stale swipe,
+      // disabled auto mode or a missing message). Settled turns have already
+      // handed their batch to the final job and are no longer in the manager.
+      if (generationId) chatAnalysis.onHostEvent("GENERATION_STOPPED", payload, chatId);
+      if (!adopted && settled.status === "settled") {
+        settled.chatArt?.early?.cancel();
+        const orphanIds = [...settled.previewImageIds];
+        settled.batch?.cancel();
+        if (orphanIds.length) {
+          void services.storage
+            .loadChatData(chatId)
+            .then((doc) => cleanupImages(chatId, orphanIds.map((imageId) => ({ imageId, assetName: `stream-preview:${imageId}` })), doc.history))
+            .catch(() => undefined);
+        }
+      }
     }
   };
 
   const handleHostEvent = async (event: string, raw: unknown): Promise<void> => {
     const payload = rec(raw);
     const chatId = str(payload.chatId) || str(rec(payload.message).chat_id);
-    if (["MESSAGE_DELETED", "MESSAGE_EDITED", "SWIPE_EDITED", "MESSAGE_SWIPED"].includes(event)) stopOpening(chatId);
-    if (event === "CHAT_CHANGED" || event === "CHAT_SWITCHED") {
-      for (const key of streams.keys()) if (key !== chatId) stopOpening(key);
-    }
+    chatAnalysis.onHostEvent(event, payload, chatId);
     switch (event) {
       case "GENERATION_STARTED":
         tracker.started(payload);
-        streamEvent(event, payload, chatId);
         return;
       case "STREAM_TOKEN_RECEIVED":
       case "GENERATION_IN_PROGRESS":
-        streamEvent(event, payload, chatId);
         return;
       case "GENERATION_STOPPED":
-        stopOpening(chatId, str(payload.generationId));
         tracker.ended(payload);
         republishStale(chatId);
         return;
       case "GENERATION_ENDED":
         return handleGenerationEnded(raw);
+      case "MESSAGE_EDITED":
+      case "SWIPE_EDITED": {
+        if (!chatId || !cardCommits.size || disposed) return;
+        const message = rec(payload.message);
+        const id = str(message.id);
+        const swipe = Number(message.swipe_id);
+        if (!id || !Number.isSafeInteger(swipe) || typeof message.content !== "string") return;
+        const key = illustrationMessageKey(toHistoryMessageId(id, swipe));
+        const token = k(chatId, key);
+        const card = cardCommits.get(token);
+        if (!card || card.published === undefined) return;
+        if (card.expires <= now() || card.repairs >= 3 || tracker.isStreaming(chatId, id)) {
+          cardCommits.delete(token);
+          return;
+        }
+        // A delayed host event must not overwrite a newer edit or a manual
+        // removal. Ignore our own echo before doing any additional reads.
+        if (message.content === card.published) return;
+        const current = findMessage(await loadMessages(services.host, chatId), id).view;
+        if (!current || current.swipeId !== swipe || swipeContent(current, swipe) !== message.content ||
+            cardCommits.get(token) !== card) return;
+        if (!changedCardLayer(card, message.content)) {
+          cardCommits.delete(token);
+          return;
+        }
+        // Replace the guard, so an older queued retry cannot publish over us.
+        const repair = { ...card, expected: message.content, repairs: card.repairs + 1 };
+        cardCommits.set(token, repair);
+        if (await publishCommitted(chatId, key, repair) === "published") emitChanged(chatId, [key]);
+        return;
+      }
       case "MESSAGE_DELETED": {
         const ids = [str(payload.messageId), str(rec(payload.message).id), ...(Array.isArray(payload.messageIds) ? payload.messageIds.map(str) : [])].filter(Boolean);
         for (const id of ids) if (chatId) await dropMessageData(chatId, id).catch((e) => log("warn", "Message data cleanup failed", toRpcError(e)));
@@ -1917,9 +2149,12 @@ export function createChatPipelineController(services: BackendServices, engine: 
     handleGenerationEnded,
     handleHostEvent,
     stripForInterceptor: (messages) => stripForInterceptor(messages),
+    interceptRequest: (messages, context) => chatAnalysis.interceptRequest(messages, context),
+    syncDisplayRegex: (enabled) => chatAnalysis.syncDisplayRegex(enabled),
     publish: (chatId, messageKey) => publish(chatId, messageKey),
 
     async recover() {
+      void chatAnalysis.syncDisplayRegex().catch(() => undefined);
       let files: string[] = [];
       try {
         files = await services.storage.list("chats/");
@@ -1955,10 +2190,12 @@ export function createChatPipelineController(services: BackendServices, engine: 
 
     dispose() {
       disposed = true;
-      for (const key of streams.keys()) stopOpening(key);
+      chatAnalysis.dispose();
+      streamingJobs.clear();
       for (const job of jobs.values()) if (!job.controller.signal.aborted) job.controller.abort("pipeline-disposed");
       for (const r of publishRetries.values()) clearTimeout(r.timer);
       publishRetries.clear();
+      cardCommits.clear();
       stalePublishes.clear();
       tracker.clear();
       engine.dispose();
@@ -1987,12 +2224,18 @@ export function createChatPipelineController(services: BackendServices, engine: 
     },
 
     cancel(params) {
+      if (!params.jobId && !params.chatId && !params.messageKey) fail("bad-request", "jobId, chatId or messageKey is required.");
+      if (params.jobId?.startsWith("stream:")) {
+        const genId = params.jobId.slice("stream:".length);
+        const snap = streamingJobs.get(genId);
+        chatAnalysis.onHostEvent("GENERATION_STOPPED", { generationId: genId }, snap?.chatId ?? params.chatId ?? "");
+        return;
+      }
       const list = [...jobs.values()].filter(
         (j) =>
           (j.snapshot.status === "queued" || j.snapshot.status === "running") &&
           (params.jobId ? j.snapshot.jobId === params.jobId : (!params.chatId || j.target.chatId === params.chatId) && (!params.messageKey || j.planKey === params.messageKey)),
       );
-      if (!params.jobId && !params.chatId && !params.messageKey) fail("bad-request", "jobId, chatId or messageKey is required.");
       for (const job of list) job.controller.abort("user-cancelled");
     },
 
@@ -2039,9 +2282,15 @@ export function createChatPipelineController(services: BackendServices, engine: 
     },
 
     listActive(chatId) {
-      return [...jobs.values()]
-        .filter((j) => !j.dismissed && (!chatId || j.target.chatId === chatId) && (j.snapshot.status === "queued" || j.snapshot.status === "running" || j.snapshot.canRetry))
-        .map((j) => jsonClone(j.snapshot));
+      const activeStreams = [...streamingJobs.values()]
+        .filter((s) => !chatId || s.chatId === chatId)
+        .map((s) => jsonClone(s));
+      return [
+        ...activeStreams,
+        ...[...jobs.values()]
+          .filter((j) => !j.dismissed && (!chatId || j.target.chatId === chatId) && (j.snapshot.status === "queued" || j.snapshot.status === "running" || j.snapshot.canRetry))
+          .map((j) => jsonClone(j.snapshot)),
+      ];
     },
 
     async regenerateSlot(params) {
@@ -2344,12 +2593,20 @@ export function createChatPipelineController(services: BackendServices, engine: 
         const running = messageJob ?? [...slotJobs.values()].find((j) => j.target.chatId === chatId && j.planKey === planKey);
         const latest = running ?? [...jobs.values()].reverse().find((j) => j.target.chatId === chatId && j.planKey === planKey && !j.dismissed);
         const lastError = lastErrors.get(k(chatId, planKey));
+        // An RPC can overtake the edit notification. Bridge only the
+        // projection that is eligible for this exact card-only rewrite.
+        const card = cardCommits.get(k(chatId, planKey));
+        const content = card?.published && card.expires > now() && (card.repairs < 3 || card.expected === m.content) &&
+          card.revisionId === doc.history.messagesByKey[planKey]?.activeRevisionId &&
+          !tracker.isStreaming(chatId, m.id) && changedCardLayer(card, m.content)
+          ? card.published : m.content;
         out.push(
           messageUiState(doc, {
             chatId,
             messageId: m.id,
             swipeIndex: m.swipeId,
             eligible: isIllustratableMessage(m),
+            content,
             ...(latest ? { job: jsonClone(latest.snapshot) } : {}),
             busy: !!messageJob && (messageJob.snapshot.status === "queued" || messageJob.snapshot.status === "running"),
             regeneratingSlotIds: regenerating,
