@@ -321,6 +321,44 @@ describe("settings pages (DOM)", () => {
     controller.destroy();
   });
 
+  test("model page: backup models are added, reordered, tested, removed and turned off", async () => {
+    const { mock, controller } = await openSettings("model");
+    const saved = () => mock.calls.filter((c) => c.method === "analysisFallback.set").map((c) => (c.params as { settings: unknown }).settings).at(-1);
+    const card = await until(() => doc.querySelector("[data-model-fallbacks]"));
+    const button = (label: string) => until(() => Array.from(card.querySelectorAll("button")).find((b) => (b.getAttribute("aria-label") || b.textContent) === label) as HTMLButtonElement | undefined);
+    await until(() => card.textContent?.includes("No backup models"));
+    const [a, b] = mock.db.llmConnections.map((c) => c.id) as [string, string];
+    const choose = async (n: number, id: string) => {
+      const select = await until(() => card.querySelector(`[aria-label="Backup ${n} connection"]`) as HTMLElement | null);
+      if (select.tagName === "SELECT") {
+        (select as HTMLSelectElement).value = id;
+        select.dispatchEvent(new win.Event("change", { bubbles: true }) as unknown as Event);
+      } else {
+        select.click();
+        const name = mock.db.llmConnections.find((c) => c.id === id)!.name;
+        (await until(() => Array.from(doc.querySelectorAll('[role="option"]')).find((o) => o.textContent?.startsWith(name)) as HTMLElement | undefined)).click();
+      }
+    };
+    (await button("Add a backup")).click();
+    await choose(1, a);
+    await until(() => saved());
+    (await button("Add a backup")).click();
+    await choose(2, b);
+    await until(() => (saved() as any).fallbacks.length === 2);
+    (await button("Move backup 2 up")).click();
+    await until(() => (saved() as any).fallbacks[0].connectionId === b);
+    expect(saved()).toEqual({ enabled: true, fallbacks: [{ connectionId: b, model: "" }, { connectionId: a, model: "" }] });
+    (await button("Test")).click();
+    await until(() => card.textContent?.includes("Works (0.9 s)"));
+    expect(mock.calls.filter((c) => c.method === "analyzer.testMessage").at(-1)!.params).toMatchObject({ analysis: { connectionId: b, model: "" } });
+    (await button("Remove backup 1")).click();
+    await until(() => (saved() as any).fallbacks.length === 1);
+    (await button("Use backup models")).click();
+    await until(() => (saved() as any).enabled === false);
+    expect(saved()).toEqual({ enabled: false, fallbacks: [{ connectionId: a, model: "" }] });
+    controller.destroy();
+  });
+
   test("system page: steppers save at once and 5 clicks reveal developer mode", async () => {
     const { mock, controller } = await openSettings("system");
     const increase = await until(() => doc.querySelector('[aria-label="1 automatic retry less"]'));

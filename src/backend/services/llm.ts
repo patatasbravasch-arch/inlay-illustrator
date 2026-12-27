@@ -25,6 +25,8 @@
  */
 import { AnalyzerClientErrorClass, parseLenientJson, type AnalyzerClientError } from "../../engine/text/json.js";
 import {
+  type AnalysisFallback,
+  type AnalysisFallbackSettings,
   ANALYZER_TIMEOUT_MAX_MS,
   ANALYZER_TIMEOUT_MIN_MS,
   normalizeAnalyzerSettings,
@@ -780,20 +782,35 @@ export function createLlmService(deps: LlmServiceDeps): LlmService {
     }
   }
 
-  // Lunchberry local: planner fallback connections, read from config/analysis-fallback.json:
-  // {"fallbacks": [{"connectionId": "...", "model": "..."}, ...]} (tried in order) or {"connectionId": "...", "model": "..."}.
-  // Delete the file or set "enabled": false to turn it off.
+  // Lunchberry local: backup analyzer connections (Settings > Model), kept in config/analysis-fallback.json:
+  // {"enabled": true, "fallbacks": [{"connectionId": "...", "model": "..."}, ...]}, tried in order. An older file may
+  // hold a single {"connectionId", "model"} and entries with "enabled": false.
   const ANALYSIS_FALLBACK_PATH = "config/analysis-fallback.json";
   const FALLBACK_CODES = ["ANALYZER_HTTP", "ANALYZER_NETWORK", "ANALYZER_TIMEOUT", "ANALYZER_PROVIDER_INTERRUPTED", "ANALYZER_EMPTY_RESPONSE"];
-  async function readAnalysisFallbacks(): Promise<Array<{ connectionId: string; model: string }>> {
+  function normalizeFallbacks(value: unknown): AnalysisFallbackSettings {
+    const file = asRecord(value);
+    const list = Array.isArray(file.fallbacks) ? file.fallbacks : [file];
+    return {
+      enabled: file.enabled !== false,
+      fallbacks: list
+        .map(asRecord)
+        .filter((f) => str(f.connectionId) && (!Array.isArray(file.fallbacks) || f.enabled !== false))
+        .map((f) => ({ connectionId: str(f.connectionId), model: str(f.model) })),
+    };
+  }
+  async function loadFallbacks(): Promise<AnalysisFallbackSettings> {
+    if (!(await host.userStorage.exists(ANALYSIS_FALLBACK_PATH, userId))) return { enabled: true, fallbacks: [] };
+    return normalizeFallbacks(JSON.parse(String(await host.userStorage.read(ANALYSIS_FALLBACK_PATH, userId))));
+  }
+  /** An unreadable file means no backups for this call, never a failed analysis. */
+  async function readAnalysisFallbacks(): Promise<AnalysisFallback[]> {
     try {
-      const j = JSON.parse(String(await (host as any).userStorage.read(ANALYSIS_FALLBACK_PATH, userId)));
-      if (!j || j.enabled === false)
-        return [];
-      const list = Array.isArray(j.fallbacks) ? j.fallbacks : [j];
-      return list.filter((f: any) => f && f.enabled !== false && typeof f.connectionId === "string" && f.connectionId.trim()).map((f: any) => ({ connectionId: f.connectionId.trim(), model: typeof f.model === "string" ? f.model.trim() : "" }));
-    } catch {}
-    return [];
+      const settings = await loadFallbacks();
+      return settings.enabled ? settings.fallbacks : [];
+    } catch (error) {
+      log("warn", `Backup models could not be read: ${errorMessage(error)}`);
+      return [];
+    }
   }
   async function runWithFallback(request: LlmCompleteRequest, options: LlmCallOptions, defaultRetries: "config" | number): Promise<LlmCompleteResult> {
     try {
@@ -912,6 +929,20 @@ export function createLlmService(deps: LlmServiceDeps): LlmService {
         log("warn", `Model list of ${connection.name || connection.id} unavailable.`, errorMessage(error));
       }
       return out;
+    },
+
+    async loadFallbacks() {
+      try {
+        return await loadFallbacks();
+      } catch (error) {
+        throw new RpcFailure({ code: "storage-error", message: `Backup models could not be read: ${errorMessage(error)}` });
+      }
+    },
+
+    async saveFallbacks(settings) {
+      const next = normalizeFallbacks({ enabled: settings?.enabled, fallbacks: asArray(settings?.fallbacks) });
+      await host.userStorage.write(ANALYSIS_FALLBACK_PATH, JSON.stringify(next, null, 2), userId);
+      return next;
     },
 
     async testMessage(text, settings) {

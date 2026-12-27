@@ -174,6 +174,25 @@ export const CHARX_LABELS = {
 /* Model settings (`axt` model panel 143574, `K0t` message test 142288)                            */
 /* ---------------------------------------------------------------------------------------------- */
 
+export const FALLBACK_LABELS = {
+  title: "Backup models",
+  toggle: "Use backup models",
+  description: "If the model above fails (no answer, busy, or a refused key), Inlay tries these in order.",
+  off: "Off: when the model above fails, the image fails.",
+  empty: "No backup models. When the model above fails, the image fails.",
+  choose: "Choose a connection",
+  connection: (n: number) => `Backup ${n} connection`,
+  model: (n: number) => `Backup ${n} model`,
+  up: (n: number) => `Move backup ${n} up`,
+  down: (n: number) => `Move backup ${n} down`,
+  remove: (n: number) => `Remove backup ${n}`,
+  test: "Test",
+  testing: "Testing…",
+  works: (seconds: string) => `Works (${seconds} s)`,
+  add: "Add a backup",
+  loadFailed: "Could not load the backup models."
+};
+
 export const MODEL_LABELS = {
   connectionSection: "Analyzer connection",
   connection: "Connection profile", // (port) replaces 제공자 / 요청 URL / API 키

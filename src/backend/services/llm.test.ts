@@ -524,3 +524,38 @@ describe("llm service", () => {
     expect(bridged).toEqual(["/api/v1/connections/oa/models"]);
   });
 });
+
+describe("backup analyzer models (config/analysis-fallback.json)", () => {
+  const PATH = "config/analysis-fallback.json";
+  const failMain = (fake: ReturnType<typeof setup>["fake"]) => {
+    fake.scriptLlm(new Error("failed (503): overloaded"), { content: "{\"ok\":true}" });
+  };
+  const ask = (llm: ReturnType<typeof setup>["llm"]) => llm.analyzerClient().complete({}, [{ role: "user", content: "hi" }], {});
+
+  test("saved backups are used in order, and none when turned off", async () => {
+    const { fake, llm } = setup();
+    expect(await llm.loadFallbacks()).toEqual({ enabled: true, fallbacks: [] });
+    const list = [{ connectionId: "cl", model: "claude-y" }];
+    expect(await llm.saveFallbacks({ enabled: true, fallbacks: [...list, { connectionId: " ", model: "x" }] })).toEqual({ enabled: true, fallbacks: list });
+    failMain(fake);
+    expect(await ask(llm)).toMatchObject({ parsed: { ok: true }, model: "claude-y" });
+    expect(fake.generateCalls).toHaveLength(2);
+    await llm.saveFallbacks({ enabled: false, fallbacks: list });
+    expect(await llm.loadFallbacks()).toEqual({ enabled: false, fallbacks: list });
+    failMain(fake);
+    await expect(ask(llm)).rejects.toMatchObject({ httpStatus: 503 });
+    expect(fake.generateCalls).toHaveLength(3);
+  });
+
+  test("files written by hand keep working; an unreadable one is reported to the settings page only", async () => {
+    const { fake, llm } = setup();
+    await fake.host.userStorage.write(PATH, JSON.stringify({ connectionId: "cl", model: "one" }), fake.userId);
+    expect(await llm.loadFallbacks()).toEqual({ enabled: true, fallbacks: [{ connectionId: "cl", model: "one" }] });
+    await fake.host.userStorage.write(PATH, JSON.stringify({ fallbacks: [{ connectionId: "cl", enabled: false }, { connectionId: "oa" }] }), fake.userId);
+    expect((await llm.loadFallbacks()).fallbacks).toEqual([{ connectionId: "oa", model: "" }]);
+    await fake.host.userStorage.write(PATH, "{broken", fake.userId);
+    await expect(llm.loadFallbacks()).rejects.toMatchObject({ error: { code: "storage-error" } });
+    failMain(fake);
+    await expect(ask(llm)).rejects.toMatchObject({ httpStatus: 503 });
+  });
+});

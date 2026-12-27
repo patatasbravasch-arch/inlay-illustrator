@@ -256,6 +256,8 @@ export const coreHandlers: HandlerGroup = {
   "connections.listDecisionModels": async (params, ctx) => ({ models: await ctx.decisions.listModels(requireId(params.connectionId, "connectionId"), { userId: ctx.userId }) }),
   "decision.testConnection": (params, ctx) => ctx.decisions.testConnection({ ...params, userId: ctx.userId }),
   "analyzer.testMessage": (params, ctx) => ctx.llm.testMessage(params.text, params.analysis ? (asRecord(params.analysis) as Partial<AnalyzerSettings>) : undefined),
+  "analysisFallback.get": async (_p, ctx) => ({ settings: await ctx.llm.loadFallbacks() }),
+  "analysisFallback.set": async (params, ctx) => ({ settings: await ctx.llm.saveFallbacks(params.settings) }),
   "image.testConnection": (params, ctx) => ctx.images.testConnection(params.connectionId),
 
   /* characters */

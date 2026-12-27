@@ -5732,6 +5732,8 @@ var RPC_METHODS = [
   "connections.listLlmModels",
   "connections.listDecisionModels",
   "analyzer.testMessage",
+  "analysisFallback.get",
+  "analysisFallback.set",
   "decision.testConnection",
   "image.testConnection",
   "workspace.listCharacters",
@@ -57931,15 +57933,27 @@ function createLlmService(deps) {
   }
   const ANALYSIS_FALLBACK_PATH = "config/analysis-fallback.json";
   const FALLBACK_CODES = ["ANALYZER_HTTP", "ANALYZER_NETWORK", "ANALYZER_TIMEOUT", "ANALYZER_PROVIDER_INTERRUPTED", "ANALYZER_EMPTY_RESPONSE"];
+  function normalizeFallbacks(value) {
+    const file = asRecord3(value);
+    const list = Array.isArray(file.fallbacks) ? file.fallbacks : [file];
+    return {
+      enabled: file.enabled !== false,
+      fallbacks: list.map(asRecord3).filter((f) => str3(f.connectionId) && (!Array.isArray(file.fallbacks) || f.enabled !== false)).map((f) => ({ connectionId: str3(f.connectionId), model: str3(f.model) }))
+    };
+  }
+  async function loadFallbacks() {
+    if (!await host.userStorage.exists(ANALYSIS_FALLBACK_PATH, userId))
+      return { enabled: true, fallbacks: [] };
+    return normalizeFallbacks(JSON.parse(String(await host.userStorage.read(ANALYSIS_FALLBACK_PATH, userId))));
+  }
   async function readAnalysisFallbacks() {
     try {
-      const j = JSON.parse(String(await host.userStorage.read(ANALYSIS_FALLBACK_PATH, userId)));
-      if (!j || j.enabled === false)
-        return [];
-      const list = Array.isArray(j.fallbacks) ? j.fallbacks : [j];
-      return list.filter((f) => f && f.enabled !== false && typeof f.connectionId === "string" && f.connectionId.trim()).map((f) => ({ connectionId: f.connectionId.trim(), model: typeof f.model === "string" ? f.model.trim() : "" }));
-    } catch {}
-    return [];
+      const settings = await loadFallbacks();
+      return settings.enabled ? settings.fallbacks : [];
+    } catch (error) {
+      log("warn", `Backup models could not be read: ${errorMessage(error)}`);
+      return [];
+    }
   }
   async function runWithFallback(request, options, defaultRetries) {
     try {
@@ -58051,6 +58065,18 @@ function createLlmService(deps) {
         log("warn", `Model list of ${connection.name || connection.id} unavailable.`, errorMessage(error));
       }
       return out;
+    },
+    async loadFallbacks() {
+      try {
+        return await loadFallbacks();
+      } catch (error) {
+        throw new RpcFailure({ code: "storage-error", message: `Backup models could not be read: ${errorMessage(error)}` });
+      }
+    },
+    async saveFallbacks(settings) {
+      const next = normalizeFallbacks({ enabled: settings?.enabled, fallbacks: asArray2(settings?.fallbacks) });
+      await host.userStorage.write(ANALYSIS_FALLBACK_PATH, JSON.stringify(next, null, 2), userId);
+      return next;
     },
     async testMessage(text, settings) {
       const started = Date.now();
@@ -68197,6 +68223,8 @@ var coreHandlers = {
   "connections.listDecisionModels": async (params, ctx) => ({ models: await ctx.decisions.listModels(requireId(params.connectionId, "connectionId"), { userId: ctx.userId }) }),
   "decision.testConnection": (params, ctx) => ctx.decisions.testConnection({ ...params, userId: ctx.userId }),
   "analyzer.testMessage": (params, ctx) => ctx.llm.testMessage(params.text, params.analysis ? asRecord3(params.analysis) : undefined),
+  "analysisFallback.get": async (_p, ctx) => ({ settings: await ctx.llm.loadFallbacks() }),
+  "analysisFallback.set": async (params, ctx) => ({ settings: await ctx.llm.saveFallbacks(params.settings) }),
   "image.testConnection": (params, ctx) => ctx.images.testConnection(params.connectionId),
   "workspace.listCharacters": async (_p, ctx) => ({ characters: await ctx.sources.listCharacters() }),
   async "charxSettings.get"(params, ctx) {

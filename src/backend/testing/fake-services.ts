@@ -317,6 +317,12 @@ export function createFakeServices(overrides: FakeServicesOverrides = {}): FakeS
     async listModels() {
       return [{ id: "fake-model", label: "fake-model" }];
     },
+    async loadFallbacks() {
+      return { enabled: true, fallbacks: [] };
+    },
+    async saveFallbacks(settings) {
+      return settings;
+    },
     async testMessage() {
       return { ok: true, latencyMs: 1, reply: "Hello." };
     },

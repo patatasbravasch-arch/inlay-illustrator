@@ -6,6 +6,7 @@ import { useApp, useAppState, useRpcQuery } from "../../state/app-state.js";
 import { toRpcError } from "../../rpc/client.js";
 import { Button, IconButton, Select, StopIcon, Switch, TextArea, TextField, cn, type SelectOption } from "../ui/index.js";
 import { guidelineName } from "../atelier/model.js";
+import { FallbackCard } from "./model-fallback.js";
 import { useConfigForm } from "./config-form.js";
 import { AlertCircleIcon, CopyIcon, PlugIcon, ResetIcon, SendIcon, SpinnerIcon } from "./icons.js";
 import { COMMON_LABELS as C, MODEL_LABELS as M, PAGE_TITLES } from "./labels.js";
@@ -152,6 +153,7 @@ export function ModelSettingsPage() {
           </Column>
         </Columns>
       </Card>
+      <FallbackCard connections={list} />
       <MessageTest dirty={form.dirty} analysis={form.dirty ? config.analysis : undefined} />
       <Card title={M.jev} data-model-jev="">
         <p class="text-xs text-muted-foreground">{M.jevDescription}</p>

@@ -21,6 +21,7 @@ import type {
   GenerationProvider,
   ImageConnectionSummary,
   InlayConfig,
+  AnalysisFallbackSettings,
   LlmConnectionSummary,
   ModelOption,
   NovelAISampling,
@@ -207,6 +208,9 @@ export interface LlmService {
   analyzerTarget(settings?: Partial<AnalyzerSettings>): Promise<AnalyzerTarget>;
   listConnections(): Promise<LlmConnectionSummary[]>;
   listModels(connectionId: string): Promise<ModelOption[]>;
+  /** Backup analyzer models for `analyzerClient` (config/analysis-fallback.json). */
+  loadFallbacks(): Promise<AnalysisFallbackSettings>;
+  saveFallbacks(settings: AnalysisFallbackSettings): Promise<AnalysisFallbackSettings>;
   /** Settings "message test" (AM T0t). `settings` = unsaved draft merged over `config.analysis` for this call only. */
   testMessage(text?: string, settings?: Partial<AnalyzerSettings>): Promise<{ ok: boolean; latencyMs: number; reply?: string; error?: RpcError }>;
 }

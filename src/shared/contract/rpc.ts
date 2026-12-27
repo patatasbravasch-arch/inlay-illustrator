@@ -55,6 +55,16 @@ export const RPC_MESSAGE_TYPE = "inlay-illustrator:rpc";
 
 export type DeepPartial<T> = T extends readonly (infer _U)[] ? T : T extends object ? { [K in keyof T]?: DeepPartial<T[K]> } : T;
 
+/** One backup analyzer model (`model` "" = the connection's own model). */
+export interface AnalysisFallback {
+  connectionId: string;
+  model: string;
+}
+export interface AnalysisFallbackSettings {
+  enabled: boolean;
+  fallbacks: AnalysisFallback[];
+}
+
 export interface LlmConnectionSummary { id: string; name: string; provider: string; model: string; isDefault: boolean; hasApiKey: boolean }
 export interface DecisionConnectionSummary { id: string; name: string; provider: string; model: string; isDefault: boolean; hasApiKey: boolean }
 /** `generationProvider` / `promptCodec` are null for providers other than NovelAI and ComfyUI (not supported). */
@@ -448,6 +458,9 @@ export interface RpcMethods {
   "connections.listDecisionModels": { params: { connectionId: string }; result: { models: ModelOption[] } };
   /** Settings "message test" (AM `T0t`). */
   "analyzer.testMessage": { params: { text?: string; /** Unsaved draft settings merged over `config.analysis` for this test only. */ analysis?: DeepPartial<AnalyzerSettings> }; result: { ok: boolean; latencyMs: number; reply?: string; error?: RpcError } };
+  /** Backup analyzer models, tried in order when the main analyzer connection fails (config/analysis-fallback.json). */
+  "analysisFallback.get": { params: Empty; result: { settings: AnalysisFallbackSettings } };
+  "analysisFallback.set": { params: { settings: AnalysisFallbackSettings }; result: { settings: AnalysisFallbackSettings } };
   "decision.testConnection": { params: { connectionId?: string; model?: string }; result: { ok: boolean; latencyMs: number; error?: RpcError } };
   "image.testConnection": { params: { connectionId?: string }; result: { ok: boolean; latencyMs: number; error?: RpcError } };
 
@@ -680,7 +693,7 @@ export type RpcEnvelope = RpcRequest | RpcResponse | RpcEvent;
 export const RPC_METHODS = [
   "session.hello", "session.getStatus", "session.closeHostDrawer",
   "config.get", "config.update", "config.factoryReset", "chatImageGeneration.set", "uiState.set",
-  "connections.listLlm", "connections.listDecision", "connections.listImage", "connections.listImageModels", "connections.listLlmModels", "connections.listDecisionModels", "analyzer.testMessage", "decision.testConnection", "image.testConnection",
+  "connections.listLlm", "connections.listDecision", "connections.listImage", "connections.listImageModels", "connections.listLlmModels", "connections.listDecisionModels", "analyzer.testMessage", "analysisFallback.get", "analysisFallback.set", "decision.testConnection", "image.testConnection",
   "workspace.listCharacters", "workspace.load", "roster.setRegistered", "roster.setActive", "roster.setSourceConnected", "recognitionKeys.set", "roster.import",
   "customCharacters.create", "customCharacters.update", "customCharacters.remove", "customCharacters.setRosterRegistered", "customCharacters.setWorkspaceEnabled", "customCharacters.promote",
   "prompts.saveForms", "prompts.setReferenceEnabled", "prompts.setAnalyzeEnabled", "prompts.setSeed", "prompts.setFramingWeights",

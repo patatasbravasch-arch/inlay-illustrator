@@ -18,7 +18,7 @@ import {
   type InlayConfig
 } from "../../../shared/contract/config.js";
 import { CHARX_SETTING_FIELDS, createEmptyCharacterDocument, type CharxSettingField } from "../../../shared/contract/character.js";
-import type { RuntimeLogEntry } from "../../../shared/contract/rpc.js";
+import type { AnalysisFallbackSettings, RuntimeLogEntry } from "../../../shared/contract/rpc.js";
 import type { MockContext, MockHandlers } from "../mock-backend.js";
 import { documentFor, findCharacter, type MockDb } from "./fixtures.js";
 
@@ -104,6 +104,7 @@ export function appendMockLog(db: MockDb, ctx: Pick<MockContext, "emit">, entry:
 }
 
 export function settingsMockHandlers(): MockHandlers {
+  let fallbacks: AnalysisFallbackSettings = { enabled: true, fallbacks: [] };
   return {
     "connections.listLlmModels": async ({ connectionId }, ctx) => {
       await ctx.delay(150);
@@ -118,6 +119,11 @@ export function settingsMockHandlers(): MockHandlers {
       await ctx.delay(900);
       if (!connection) return { ok: false, latencyMs: 0, error: { code: "not-found", message: "No connection profile is selected." } };
       return { ok: true, latencyMs: 912, reply: `Hello! (${ctx.db.config.analysis.model || connection.model} via ${connection.name}) You said: "${(text ?? "").slice(0, 60)}"` };
+    },
+    "analysisFallback.get": () => ({ settings: fallbacks }),
+    "analysisFallback.set": ({ settings }) => {
+      fallbacks = structuredClone(settings);
+      return { settings: fallbacks };
     },
     "decision.testConnection": async ({ connectionId, model }, ctx) => {
       await ctx.delay(100);
