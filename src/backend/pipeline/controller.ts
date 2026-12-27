@@ -125,6 +125,8 @@ const AUTO_RETRY_DELAY_MS = 100;
 /** An automatic run whose message text changed starts over this many times, after a pause for the edits to settle. */
 const EDITED_RESTARTS = 2;
 const EDITED_SETTLE_MS = 1_000;
+/** Whether Hone refined the last reply it was waited for, in any chat. */
+const HONE_NOTE_PATH = "config/hone.json";
 /**
  * Hone (message refinement extension) rewrites a reply once, after all its passes, and drops its rewrite when the message
  * changed meanwhile. Where it refines the replies, an automatic run lets it finish first, up to this long.
@@ -782,7 +784,14 @@ export function createChatPipelineController(services: BackendServices, engine: 
     const signal = job.controller.signal;
     const messages = await loadMessages(services.host, chatId);
     const { index, view: before } = findMessage(messages, messageId);
-    if (!before || !expectsHone(messages, index)) return true;
+    if (!before) return true;
+    // A new chat has no refined reply yet. Without the note Hone's rewrite of its first replies would come after our
+    // pictures, and Hone gives up on a message that changed meanwhile: it could never start there.
+    const noted = (await services.storage.readJson<{ active?: boolean }>(HONE_NOTE_PATH, {}))?.active === true;
+    if (!noted && !expectsHone(messages, index)) return true;
+    const note = async (active: boolean) => {
+      if (active !== noted) await services.storage.updateJson<{ active?: boolean }>(HONE_NOTE_PATH, {}, () => ({ active })).catch(() => undefined);
+    };
     job.snapshot.progress = phaseProgress("queued");
     emitProgress(job);
     const deadline = now() + honeWaitMs;
@@ -792,8 +801,12 @@ export function createChatPipelineController(services: BackendServices, engine: 
       const view = findMessage(await loadMessages(services.host, chatId), messageId).view;
       if (!view) return true;
       if (view.swipeId !== swipeIndex) return false;
-      if (view.content !== before.content || (view.honeRefined && !before.honeRefined)) return true;
+      if (view.content !== before.content || (view.honeRefined && !before.honeRefined)) {
+        if (view.honeRefined) await note(true);
+        return true;
+      }
     }
+    await note(false);
     log("info", "Hone did not change the reply in time; illustrating it as it is.", { chatId, planKey: job.planKey });
     return true;
   };
@@ -833,8 +846,14 @@ export function createChatPipelineController(services: BackendServices, engine: 
         const { view: shown } = findMessage(await loadMessages(services.host, chatId), messageId);
         const text = shown ? swipeContent(shown, swipeIndex) : null;
         if (text !== null && !simultaneousStory(settled.source, settled.detectors)(cleanMessageContent(text))) {
-          dropSettled(chatId, settled);
-          return { kind: "edited" };
+          const moved = await chatAnalysis.followRewrite(chatId, historyId, settled, cleanMessageContent(text));
+          if (!moved) {
+            dropSettled(chatId, settled);
+            return { kind: "edited" };
+          }
+          log("info", "The reply was rewritten; its illustrations move to the new text.", { chatId, planKey });
+          // Also what a further attempt of this job starts from.
+          opts.chatAnalysisSettled = moved;
         }
       }
     }
@@ -983,7 +1002,8 @@ export function createChatPipelineController(services: BackendServices, engine: 
             historyId,
             planKey,
             clean: built.clean,
-            slots: revisionSlot ? [revisionSlot] : slots,
+            // Finished pictures are matched by their plan. Keep the prose it was made with, at its new place.
+            slots: revisionSlot ? [revisionSlot] : settled?.plannedText ? slots.map((s) => ({ ...s, ...settled.plannedText!.get(s.index) })) : slots,
             countPolicy: opts.revision ? fixedCountPolicy(1) : plan.countPolicy,
             attemptKind,
             automatic: opts.automatic,
@@ -1017,7 +1037,9 @@ export function createChatPipelineController(services: BackendServices, engine: 
                 if (update.imageId) for (const [id, frame] of frames) {
                   if (id !== update.slotId && frame.imageId === update.imageId) frames.delete(id);
                 }
-                frames.set(update.slotId, { ...update, width: update.width || old?.width || 1024, height: update.height || old?.height || 1024 });
+                const shown = settled?.plannedText && slots.find((s) => s.slotId === update.slotId);
+                const place = shown && { before: shown.beforeText.slice(-120), after: shown.afterText.slice(0, 120) };
+                frames.set(update.slotId, { ...update, ...place, width: update.width || old?.width || 1024, height: update.height || old?.height || 1024 });
               }
               job.snapshot.previews = [...frames.values()].sort((a, b) => a.slotIndex - b.slotIndex);
               job.snapshot.completedSlots = job.snapshot.previews.filter((p) => p.imageId).length;

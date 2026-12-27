@@ -99,6 +99,7 @@ import { cleanMessageContent, messageSlots, stripForInterceptor } from "./markup
 import { cleanInlayText } from "../inlay-content.js";
 import { createAnimaDirector } from "./anima-director.js";
 import { chatLimits, estimateChatInput } from "./chat-budget.js";
+import { placeInRewrittenReply } from "./rewritten-reply.js";
 import { chatArtContract, prepareChatArt, startChatArt, type ChatArt } from "./novelai-stream.js";
 
 type Rec = Record<string, unknown>;
@@ -246,9 +247,14 @@ export type SettleReplyResult =
       previewFrames: IllustrationPreview[];
       detectors: NativeAssetDetector[];
       slots: IllustrationSlot[];
+      /** How the batch's finished images reach `slots` (see `alignSlots`). */
+      alignment?: Pick<ReturnType<typeof alignChatAnalysisToFinalReply>, "moves" | "anchors">;
+      /** After a rewrite: the prose each picture was planned with, by slot index of `slots`. */
+      plannedText?: Map<number, Pick<IllustrationSlot, "beforeText" | "afterText">>;
       analysisConfig: unknown;
       continuation?: StoredChatAnalysisContinuation;
     };
+export type SettledReply = Extract<SettleReplyResult, { status: "settled" }>;
 
 export interface ChatAnalysisCallbacks {
   onWaitingChat?(turn: ActiveChatAnalysisTurn): void;
@@ -279,6 +285,11 @@ export interface ChatAnalysisManager {
     content: string;
     generationType: string;
   }): Promise<SettleReplyResult>;
+  /**
+   * Move a settled plan and its images onto a rewritten reply (Hone). null: the text tells
+   * another story, or the reply was continued, and the plan cannot be kept.
+   */
+  followRewrite(chatId: string, historyId: string, settled: SettledReply, clean: string): Promise<SettledReply | null>;
   /** Load a previously settled chat-analysis payload for Retry (remapped onto current slots). */
   loadStoredAnalysis(
     chatId: string,
@@ -1370,9 +1381,49 @@ export function createChatAnalysisManager(deps: {
         previewFrames: previewFrames.sort((a, b) => a.slotIndex - b.slotIndex),
         detectors: turn.detectors,
         slots,
+        ...(aligned ? { alignment: { moves: aligned.moves, anchors: aligned.anchors } } : {}),
         analysisConfig: turn.analysisConfig,
         ...(continuation ? { continuation } : {}),
       };
+    },
+
+    async followRewrite(chatId, historyId, settled, clean) {
+      // A continued reply also carries the pictures of its earlier part, which are placed by the old paragraphs.
+      if (settled.continuation || !settled.alignment) return null;
+      const raw = settled.analysis.raw as StoredChatAnalysisEntry["raw"];
+      const { slots } = messageSlots(illustrationMessageKey(historyId), clean, settled.detectors, true);
+      const places = placeInRewrittenReply(settled.slots, slots, raw.illustrations.map((i) => i.slot_number));
+      if (!places) return null;
+
+      const movedRaw = { ...raw, illustrations: raw.illustrations.map((i) => ({ ...i, slot_number: places.get(i.slot_number)! })) };
+      // The batch applies its moves once, from the streamed positions. Join both steps.
+      const { moves, anchors } = settled.alignment;
+      const streamed = new Map([...moves].map(([from, to]) => [to, from]));
+      const joined = new Map<string, string>();
+      const plannedText: SettledReply["plannedText"] = new Map();
+      for (const [from, to] of places) {
+        const old = settled.slots[from]!;
+        const token = "slot:" + old.slotId;
+        joined.set(streamed.get(token) ?? token, "slot:" + slots[to]!.slotId);
+        plannedText.set(to, { beforeText: old.beforeText, afterText: old.afterText });
+      }
+      settled.batch?.alignSlots(joined, anchors);
+
+      const previewFrames = settled.previewFrames.flatMap((frame) => {
+        const to = places.get(frame.slotIndex);
+        const slot = to === undefined ? undefined : slots[to];
+        return slot ? [{ ...frame, slotId: slot.slotId, slotIndex: slot.index,
+          before: slot.beforeText.slice(-120), after: slot.afterText.slice(0, 120) }] : [];
+      });
+      // Retry reads the stored plan against the text it finds in the chat.
+      const entry = (await readStoredFile(chatId)).byHistoryId[historyId];
+      if (entry) {
+        await saveStoredEntry(chatId, { ...entry, raw: movedRaw, slotAnchors: buildSlotAnchors(slots) }).catch((e) =>
+          log("warn", "Failed to persist the plan of a rewritten reply", toRpcError(e)),
+        );
+      }
+      return { ...settled, source: clean, slots, plannedText, previewFrames,
+        alignment: { moves: joined, anchors }, analysis: { ...settled.analysis, raw: movedRaw } };
     },
 
     async loadStoredAnalysis(chatId, historyId, slots) {

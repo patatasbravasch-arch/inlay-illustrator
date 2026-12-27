@@ -249,7 +249,7 @@ describe("Simultaneous illustrations in the Lumiverse event order", () => {
     });
   }
 
-  test("Hone: the streamed plan is dropped for the refined reply, which the separate analyzer reads", async () => {
+  test("Hone: the streamed plan is dropped when the refined reply tells something else, which the separate analyzer reads", async () => {
     const h = await setup(1);
     try {
       const earlier = { id: "m0", content: "Earlier.\n\nReply.", metadata: { hone_refined: true } };
@@ -274,6 +274,54 @@ describe("Simultaneous illustrations in the Lumiverse event order", () => {
       expect(asked).not.toContain("AM-SLOT]]");
     } finally { h.dispose(); }
   });
+
+  // Reworded throughout, first paragraph split in two, last two merged. Hone's model may drop, keep or damage the hidden scene data.
+  for (const data of ["dropped", "kept", "damaged"] as const) {
+    test("Hone: the streamed images move to the rewritten reply; scene data " + data, async () => {
+      const h = await setup(2);
+      try {
+        // A new chat has no refined reply yet: the note from another chat makes the run wait.
+        const newChat = data === "dropped";
+        if (newChat) await h.fx.services.storage.updateJson<{ active?: boolean }>("config/hone.json", {}, () => ({ active: true }));
+        const earlier = { id: "m0", content: "Earlier.\n\nReply.", metadata: { hone_refined: !newChat } };
+        const reply = h.part(0) + h.part(1) + "\n\n" + paragraphs[2];
+        const prose = [
+          "At the school gate Alice waved to Shouta.",
+          "Morning light was catching in her silver hair.",
+          '"Late again!" Laughing, she grabbed hold of his sleeve. Up in the staff room, Mr. Bob watched from his window and sighed.',
+          "The bell rang.",
+        ];
+        const kept = data === "kept" ? h.block(0) : data === "damaged" ? h.block(0).replace("[[/AM-SLOT]]", "") : "";
+        const refined = [prose[0], ...(kept ? [kept] : []), ...prose.slice(1)].join("\n\n");
+        await h.pipeline.handleHostEvent("GENERATION_IN_PROGRESS", target);
+        await h.stream(reply);
+        await waitFor(() => h.latest()?.completedSlots === 2);
+        const ids = h.latest()!.previews!.map((p) => p.imageId!);
+        h.fx.setMessages([earlier, question, { id: "m1", content: reply }]);
+        await h.pipeline.handleGenerationEnded({ ...start, messageId: "m1", content: reply });
+        await new Promise((r) => setTimeout(r, 300));
+        expect(h.fx.message("m1").content).toBe(reply);
+        h.fx.setMessages([earlier, question, { id: "m1", content: refined, metadata: { hone_refined: true } }]);
+        const result = () => finished(h.fx).find((f) => !f.jobId.startsWith("stream:"));
+        await waitFor(() => !!result());
+        expect(result()?.result).toBe("completed");
+        // Nothing is planned or painted twice.
+        expect(h.fx.imageRequests).toHaveLength(2);
+        expect(h.fx.llmRequests).toHaveLength(0);
+        expect(h.fx.deletedImageIds).toEqual([]);
+        const baked = h.fx.message("m1").content;
+        expect(baked).not.toContain("AM-SLOT");
+        expect(cleanMessageContent(baked)).toBe(prose.join("\n\n"));
+        const at = [prose[1]!, ids[0]!, prose[2]!, ids[1]!, prose[3]!].map((t) => baked.indexOf(t));
+        expect(at.every((n) => n >= 0)).toBe(true);
+        expect(at).toEqual([...at].sort((a, b) => a - b));
+        // A later selection or reload still finds the pictures at their new place.
+        const state = (await h.pipeline.getMessageStates(CHAT_ID, ["m1"])).messages[0]!;
+        expect(state.slots.map((s) => s.placement?.before)).toEqual([prose[1]!, prose[2]!.slice(1)]);
+        expect(await h.fx.services.storage.readJson<unknown>("config/hone.json", null)).toEqual({ active: true });
+      } finally { h.dispose(); }
+    });
+  }
 
   for (const visibility of ["hidden", "shown"] as const) {
     test("a card publishes late after Inlay, without resurrecting edited prose: " + visibility, async () => {

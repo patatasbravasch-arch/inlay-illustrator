@@ -63594,6 +63594,84 @@ function estimateChatInput(messages) {
   return total;
 }
 
+// src/backend/pipeline/rewritten-reply.ts
+var MIN_SHARED = 0.2;
+var MAX_CELLS = 16000000;
+var UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u;
+function storyWords(text) {
+  const words = [];
+  for (const [run] of text.toLowerCase().matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
+    if (UNSPACED.test(run))
+      words.push(...run);
+    else if (/\p{Script=Hangul}/u.test(run))
+      words.push(run.slice(0, 2));
+    else if (run.length > 3)
+      words.push(run.slice(0, 5));
+  }
+  return words;
+}
+function wordsWithGaps(slots) {
+  const words = [];
+  const gaps = slots.map((slot) => {
+    words.push(...storyWords(slot.beforeText));
+    return words.length;
+  });
+  const last = slots.at(-1);
+  if (last && !last.atEnd)
+    words.push(...storyWords(last.afterText));
+  return { words, gaps };
+}
+function sharedWords(a, b) {
+  const width = b.length + 1;
+  const table = new Uint16Array((a.length + 1) * width);
+  for (let i = a.length - 1;i >= 0; i--) {
+    for (let j = b.length - 1;j >= 0; j--) {
+      table[i * width + j] = a[i] === b[j] ? table[(i + 1) * width + j + 1] + 1 : Math.max(table[(i + 1) * width + j], table[i * width + j + 1]);
+    }
+  }
+  const pairs = [];
+  for (let i = 0, j = 0;i < a.length && j < b.length; ) {
+    if (a[i] === b[j])
+      pairs.push([i++, j++]);
+    else if (table[(i + 1) * width + j] >= table[i * width + j + 1])
+      i++;
+    else
+      j++;
+  }
+  return pairs;
+}
+function placeInRewrittenReply(before, after, illustrated) {
+  const wanted = [...new Set(illustrated)].sort((a, b) => a - b);
+  if (!wanted.length || wanted.length > after.length || wanted.some((i) => !before[i]))
+    return null;
+  const old = wordsWithGaps(before);
+  const next = wordsWithGaps(after);
+  if (!old.words.length || !next.words.length || old.words.length * next.words.length > MAX_CELLS)
+    return null;
+  const pairs = sharedWords(old.words, next.words);
+  if (2 * pairs.length / (old.words.length + next.words.length) < MIN_SHARED)
+    return null;
+  const cost = (from, to) => {
+    const x = old.gaps[from];
+    const y = next.gaps[to];
+    const crossed = pairs.reduce((n, [a, b]) => n + (a < x === b < y ? 0 : 1), 0);
+    return crossed + Math.abs(x / old.words.length - y / next.words.length);
+  };
+  let row = after.map(() => ({ cost: 0, path: [] }));
+  for (const [n, from] of wanted.entries()) {
+    let best;
+    row = after.map((_, to) => {
+      const previous = n ? best : { cost: 0, path: [] };
+      const here = row[to];
+      if (n && Number.isFinite(here.cost) && (!best || here.cost < best.cost))
+        best = here;
+      return previous ? { cost: previous.cost + cost(from, to), path: [...previous.path, to] } : { cost: Infinity, path: [] };
+    });
+  }
+  const result = row.reduce((a, b) => b.cost < a.cost ? b : a);
+  return Number.isFinite(result.cost) ? new Map(wanted.map((from, n) => [from, result.path[n]])) : null;
+}
+
 // src/backend/pipeline/chat-analysis.ts
 var rec15 = (v) => v && typeof v === "object" && !Array.isArray(v) ? v : {};
 var str12 = (v) => v == null ? "" : String(v).trim();
@@ -64647,8 +64725,54 @@ function createChatAnalysisManager(deps) {
         previewFrames: previewFrames.sort((a, b) => a.slotIndex - b.slotIndex),
         detectors: turn.detectors,
         slots,
+        ...aligned ? { alignment: { moves: aligned.moves, anchors: aligned.anchors } } : {},
         analysisConfig: turn.analysisConfig,
         ...continuation ? { continuation } : {}
+      };
+    },
+    async followRewrite(chatId, historyId, settled, clean) {
+      if (settled.continuation || !settled.alignment)
+        return null;
+      const raw = settled.analysis.raw;
+      const { slots } = messageSlots(illustrationMessageKey(historyId), clean, settled.detectors, true);
+      const places = placeInRewrittenReply(settled.slots, slots, raw.illustrations.map((i) => i.slot_number));
+      if (!places)
+        return null;
+      const movedRaw = { ...raw, illustrations: raw.illustrations.map((i) => ({ ...i, slot_number: places.get(i.slot_number) })) };
+      const { moves, anchors } = settled.alignment;
+      const streamed = new Map([...moves].map(([from, to]) => [to, from]));
+      const joined = new Map;
+      const plannedText = new Map;
+      for (const [from, to] of places) {
+        const old = settled.slots[from];
+        const token = "slot:" + old.slotId;
+        joined.set(streamed.get(token) ?? token, "slot:" + slots[to].slotId);
+        plannedText.set(to, { beforeText: old.beforeText, afterText: old.afterText });
+      }
+      settled.batch?.alignSlots(joined, anchors);
+      const previewFrames = settled.previewFrames.flatMap((frame) => {
+        const to = places.get(frame.slotIndex);
+        const slot = to === undefined ? undefined : slots[to];
+        return slot ? [{
+          ...frame,
+          slotId: slot.slotId,
+          slotIndex: slot.index,
+          before: slot.beforeText.slice(-120),
+          after: slot.afterText.slice(0, 120)
+        }] : [];
+      });
+      const entry = (await readStoredFile(chatId)).byHistoryId[historyId];
+      if (entry) {
+        await saveStoredEntry(chatId, { ...entry, raw: movedRaw, slotAnchors: buildSlotAnchors2(slots) }).catch((e) => log("warn", "Failed to persist the plan of a rewritten reply", toRpcError(e)));
+      }
+      return {
+        ...settled,
+        source: clean,
+        slots,
+        plannedText,
+        previewFrames,
+        alignment: { moves: joined, anchors },
+        analysis: { ...settled.analysis, raw: movedRaw }
       };
     },
     async loadStoredAnalysis(chatId, historyId, slots) {
@@ -64718,6 +64842,7 @@ var MAX_SETTINGS_SNAPSHOTS = 16;
 var AUTO_RETRY_DELAY_MS = 100;
 var EDITED_RESTARTS = 2;
 var EDITED_SETTLE_MS = 1000;
+var HONE_NOTE_PATH = "config/hone.json";
 var HONE_WAIT_MAX_MS = 5 * 60000;
 var HONE_POLL_MS = 1000;
 var STREAM_WAIT_MAX_MS = 5 * 60000;
@@ -65156,8 +65281,17 @@ function createChatPipelineController(services, engine, options = {}) {
     const signal = job.controller.signal;
     const messages = await loadMessages(services.host, chatId);
     const { index, view: before } = findMessage(messages, messageId);
-    if (!before || !expectsHone(messages, index))
+    if (!before)
       return true;
+    const noted = (await services.storage.readJson(HONE_NOTE_PATH, {}))?.active === true;
+    if (!noted && !expectsHone(messages, index))
+      return true;
+    const note = async (active) => {
+      if (active !== noted)
+        await services.storage.updateJson(HONE_NOTE_PATH, {}, () => ({ active })).catch(() => {
+          return;
+        });
+    };
     job.snapshot.progress = phaseProgress("queued");
     emitProgress(job);
     const deadline = now() + honeWaitMs;
@@ -65170,9 +65304,13 @@ function createChatPipelineController(services, engine, options = {}) {
         return true;
       if (view.swipeId !== swipeIndex)
         return false;
-      if (view.content !== before.content || view.honeRefined && !before.honeRefined)
+      if (view.content !== before.content || view.honeRefined && !before.honeRefined) {
+        if (view.honeRefined)
+          await note(true);
         return true;
+      }
     }
+    await note(false);
     log("info", "Hone did not change the reply in time; illustrating it as it is.", { chatId, planKey: job.planKey });
     return true;
   };
@@ -65212,8 +65350,13 @@ function createChatPipelineController(services, engine, options = {}) {
         const { view: shown } = findMessage(await loadMessages(services.host, chatId), messageId);
         const text = shown ? swipeContent(shown, swipeIndex) : null;
         if (text !== null && !simultaneousStory(settled.source, settled.detectors)(cleanMessageContent(text))) {
-          dropSettled(chatId, settled);
-          return { kind: "edited" };
+          const moved = await chatAnalysis.followRewrite(chatId, historyId, settled, cleanMessageContent(text));
+          if (!moved) {
+            dropSettled(chatId, settled);
+            return { kind: "edited" };
+          }
+          log("info", "The reply was rewritten; its illustrations move to the new text.", { chatId, planKey });
+          opts.chatAnalysisSettled = moved;
         }
       }
     }
@@ -65341,7 +65484,7 @@ function createChatPipelineController(services, engine, options = {}) {
           historyId,
           planKey,
           clean: built.clean,
-          slots: revisionSlot ? [revisionSlot] : slots,
+          slots: revisionSlot ? [revisionSlot] : settled?.plannedText ? slots.map((s) => ({ ...s, ...settled.plannedText.get(s.index) })) : slots,
           countPolicy: opts.revision ? fixedCountPolicy(1) : plan.countPolicy,
           attemptKind,
           automatic: opts.automatic,
@@ -65379,7 +65522,9 @@ function createChatPipelineController(services, engine, options = {}) {
                   if (id !== update.slotId && frame.imageId === update.imageId)
                     frames.delete(id);
                 }
-              frames.set(update.slotId, { ...update, width: update.width || old?.width || 1024, height: update.height || old?.height || 1024 });
+              const shown = settled?.plannedText && slots.find((s) => s.slotId === update.slotId);
+              const place = shown && { before: shown.beforeText.slice(-120), after: shown.afterText.slice(0, 120) };
+              frames.set(update.slotId, { ...update, ...place, width: update.width || old?.width || 1024, height: update.height || old?.height || 1024 });
             }
             job.snapshot.previews = [...frames.values()].sort((a, b) => a.slotIndex - b.slotIndex);
             job.snapshot.completedSlots = job.snapshot.previews.filter((p) => p.imageId).length;
