@@ -187,6 +187,9 @@ export const COUNT_LABELS = {
   resolutionButton: "Generation resolution: {value}", // 생성 해상도: {value}
   resolutionMenu: "Generation resolution", // 생성 해상도
   resolutionAuto: "Auto", // 자동
+  persona: "Persona for this chat's pictures", // (port)
+  personaButton: "Persona for this chat's pictures: {value}", // (port)
+  personaAuto: "Auto: same as the chat", // (port)
   aiCoordinates: "AI coordinates", // AI 좌표 지정
   aiCoordinatesTitle: "On: the analysis AI places each character. Off: NovelAI places characters." // (port) 켜면 분석 AI가 캐릭터 좌표를 지정, 끄면 NovelAI 자동 배치
 } as const;

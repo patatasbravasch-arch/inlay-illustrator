@@ -251,7 +251,7 @@ export interface SourcesServiceDeps {
   host: SpindleHost;
   userId: string | undefined;
   imageBytes?: Pick<ImageBytesService, "getJson">;
-  storage?: Pick<StorageService, "hasCharacterDocument">;
+  storage?: Pick<StorageService, "hasCharacterDocument"> & Partial<Pick<StorageService, "loadChatData">>;
   log?: RunLog;
   now?: () => number;
 }
@@ -319,7 +319,8 @@ export function createSourcesService(deps: SourcesServiceDeps): SourcesService {
       chatId: str(dto.id),
       characterId: str(dto.character_id),
       groupCharacterIds: group ? uniqueTrimmed(asArray(metadata.character_ids)) : [],
-      personaId: str(metadata.persona_id) || null,
+      // Lumiverse keeps the persona chosen in a chat under `active_persona_id`; `persona_id` is older / imported data.
+      personaId: str(metadata.active_persona_id) || str(metadata.persona_id) || null,
       metadata,
     };
   }
@@ -328,6 +329,7 @@ export function createSourcesService(deps: SourcesServiceDeps): SourcesService {
     return {
       personaId: str(dto.id),
       name: str(dto.name),
+      title: str(dto.title),
       description: String(dto.description ?? ""),
       avatarImageId: str(dto.image_id) || null,
       isDefault: dto.is_default === true,
@@ -450,7 +452,7 @@ export function createSourcesService(deps: SourcesServiceDeps): SourcesService {
         if (id && !order.some((o) => o.id === id)) order.push({ id, scope });
       };
       character.worldBookIds.forEach((id) => push(id, "character"));
-      const persona = await activePersona();
+      const persona = await service.getActivePersona(options.chatId);
       if (persona?.attachedWorldBookId) push(persona.attachedWorldBookId, "persona");
       let chat: ChatInfo | null = null;
       if (options.chatId) chat = await chatInfo(options.chatId).catch(() => null);
@@ -576,11 +578,16 @@ export function createSourcesService(deps: SourcesServiceDeps): SourcesService {
       }
     },
 
-    async getActivePersona(chatId) {
+    async getActivePersona(chatId, options = {}) {
       if (chatId) {
-        const chat = await chatInfo(chatId).catch(() => null);
-        if (chat?.personaId) {
-          const dto = await host.personas.get(chat.personaId, userId).catch(() => null);
+        const [chat, picked] = await Promise.all([
+          chatInfo(chatId).catch(() => null),
+          options.ignorePick ? undefined : deps.storage?.loadChatData?.(chatId).then((d) => d.picturePersonaId, () => undefined),
+        ]);
+        // Always by id: several personas may share one name. A deleted persona falls through to the next.
+        for (const id of [picked, chat?.personaId]) {
+          if (!id) continue;
+          const dto = await host.personas.get(id, userId).catch(() => null);
           if (dto) return toPersonaInfo(asRecord(dto));
         }
       }

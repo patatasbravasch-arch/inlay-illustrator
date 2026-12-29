@@ -11,8 +11,9 @@ import { applyCountAction, applyExecutionAction, countLimits, countToggleText, c
 import { COUNT_LABELS, ERROR_DIALOG_LABELS, fill, TOAST_LABELS } from "./labels.js";
 import type { ChatRuntimeStore } from "./runtime-store.js";
 import { buildToastStack, errorDetailText, errorLogText, hasErrorDetails, type RuntimeToastModel } from "./toast-model.js";
-import { CrosshairIcon, GenerateIcon, OverviewIcon, ResolutionIcon, RetryIcon } from "./widgets.js";
+import { CrosshairIcon, GenerateIcon, OverviewIcon, PersonaIcon, ResolutionIcon, RetryIcon } from "./widgets.js";
 import type { AtelierState } from "../../shared/contract/atelier.js";
+import type { PicturePersonaOption, PicturePersonaState } from "../../shared/contract/rpc.js";
 
 export type ToastCommand = "cancel" | "retry" | "restart" | "dismiss";
 
@@ -338,6 +339,38 @@ function useExecutionSettings(app: AppController, config: InlayConfig) {
   return { view, novelai: provider === "novelai", apply, retry, failed };
 }
 
+/** Persona of this chat's pictures. Read each time the panel opens: the chat's own persona can change in Lumiverse. */
+function usePicturePersona(app: AppController, chatId: string, open: boolean) {
+  const revision = useSelector(app.store, (s) => s.chatDataRevision[chatId] ?? 0);
+  const [state, setState] = useState<PicturePersonaState | null>(null);
+  const [saving, setSaving] = useState(false);
+  const request = useRef(0);
+  useEffect(() => {
+    if (!open || !chatId) return;
+    const id = ++request.current;
+    void app.call("personas.getForPictures", { chatId }).then((next) => { if (id === request.current) setState(next); }, () => undefined);
+    return () => { request.current += 1; };
+  }, [app, chatId, open, revision]);
+  const pick = async (personaId: string | null) => {
+    if (saving || personaId === (state?.pickedId ?? null)) return;
+    setSaving(true);
+    try {
+      const next = await app.call("personas.setForPictures", { chatId, personaId });
+      request.current += 1;
+      setState(next);
+    } catch (error) {
+      app.notifyError(error);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return { state, saving, pick };
+}
+
+function PersonaFace({ persona }: { persona: PicturePersonaOption | undefined }) {
+  return persona?.avatarUrl ? <img class="ii-am-chat-count__persona-face" src={persona.avatarUrl} alt="" /> : <span class="ii-am-chat-count__persona-face"><PersonaIcon /></span>;
+}
+
 interface CountPanelProps {
   app: AppController;
   settings: ChatImageGenerationSettings;
@@ -351,11 +384,14 @@ function CountPanel({ app, settings, config, chatId, generateLatest, openOvervie
   const [expanded, setExpanded] = useState(false);
   const [starting, setStarting] = useState(false);
   const chatBusy = useSelector(app.store, (s) => Object.values(s.generationJobs).some((job) => job.chatId === chatId && (job.status === "queued" || job.status === "running")));
-  const [menu, setMenu] = useState<"none" | "generation" | "count" | "scene" | "resolution">("none");
+  const [menu, setMenu] = useState<"none" | "generation" | "count" | "scene" | "resolution" | "persona">("none");
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "failed">("saved");
   const [sceneSaving, setSceneSaving] = useState(false);
   const failedValue = useRef<ChatImageGenerationSettings | null>(null);
   const execution = useExecutionSettings(app, config);
+  const persona = usePicturePersona(app, chatId, expanded);
+  const personas = persona.state?.personas ?? [];
+  const shownPersona = personas.find((p) => p.personaId === (persona.state?.pickedId ?? persona.state?.chatPersonaId));
   const limits = countLimits(config.ui.developerModeEnabled);
   const view: CountView = countView(settings, limits);
   // The directing menu reads the Maid Atelier library (loaded once; `atelier.changed` keeps it current).
@@ -515,6 +551,38 @@ function CountPanel({ app, settings, config, chatId, generateLatest, openOvervie
               >
                 <OverviewIcon />
               </button>
+            ) : null}
+            {personas.length > 1 ? (
+              <span class="ii-am-chat-count__persona">
+                <button
+                  type="button"
+                  class="ii-am-chat-count__option ii-am-chat-count__persona-button"
+                  aria-label={fill(COUNT_LABELS.personaButton, { value: persona.state?.pickedId ? shownPersona?.title || shownPersona?.name || "" : COUNT_LABELS.personaAuto })}
+                  title={COUNT_LABELS.persona}
+                  aria-haspopup="menu"
+                  aria-expanded={menu === "persona"}
+                  data-ii-picked={persona.state?.pickedId ? "true" : undefined}
+                  onClick={() => setMenu(menu === "persona" ? "none" : "persona")}
+                >
+                  <PersonaFace persona={shownPersona} />
+                </button>
+                {menu === "persona" ? (
+                  <div class="ii-am-chat-count__menu ii-am-chat-count__persona-menu" role="menu" aria-label={COUNT_LABELS.persona}>
+                    <button type="button" role="menuitemradio" aria-checked={!persona.state?.pickedId} class="ii-am-chat-count__menu-item" disabled={persona.saving} onClick={() => { setMenu("none"); void persona.pick(null); }}>
+                      {COUNT_LABELS.personaAuto}
+                    </button>
+                    {personas.map((p) => (
+                      <button key={p.personaId} type="button" role="menuitemradio" aria-checked={persona.state?.pickedId === p.personaId} class="ii-am-chat-count__menu-item" data-ii-persona-id={p.personaId} disabled={persona.saving} onClick={() => { setMenu("none"); void persona.pick(p.personaId); }}>
+                        <PersonaFace persona={p} />
+                        <span class="ii-am-chat-count__persona-text">
+                          <span>{p.name}</span>
+                          {p.title || p.description ? <span class="ii-am-chat-count__persona-detail">{p.title || p.description}</span> : null}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </span>
             ) : null}
             {sceneAvailable ? (
               <span class="ii-am-chat-count__scene">

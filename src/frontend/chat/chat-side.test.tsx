@@ -654,6 +654,21 @@ describe("chat side (DOM, dev mock)", () => {
     expect(r.mock.db.config.runtime.analysisExecution).toEqual({ resolution: null, aiCoordinates: false });
   });
 
+  test("toolbar persona menu tells same-name personas apart and picks one for this chat", async () => {
+    const r = rig();
+    for (const p of r.mock.db.personas) p.name = "Joon";
+    await r.app.init();
+    (await until(() => q(".ii-am-chat-count__toggle"))).click();
+    const button = await until(() => q(".ii-am-chat-count__persona-button"));
+    expect(button.querySelector("img")).not.toBeNull();
+    button.click();
+    const items = await until(() => { const all = [...doc.querySelectorAll('.ii-am-chat-count__persona-menu [role="menuitemradio"]')]; return all.length ? all : null; });
+    expect(items.map((i) => [i.textContent, i.getAttribute("aria-checked")])).toEqual([["Auto: same as the chat", "true"], ["JoonA transfer student.", "false"], ["Joon", "false"]]);
+    (items[2] as HTMLElement).click();
+    await until(() => q('.ii-am-chat-count__persona-button[data-ii-picked="true"]'));
+    expect(calls(r, "personas.setForPictures")[0]!.params).toMatchObject({ personaId: "persona-2" });
+  });
+
   test("toolbar scene menu lists the Maid Atelier directing guidelines and selects through the Atelier", async () => {
     const r = rig();
     await r.app.init();

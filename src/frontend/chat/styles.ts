@@ -608,6 +608,16 @@ export const CHAT_SIDE_CSS = String.raw`
 .ii-am-root .ii-am-chat-count__overview { width: 32px; }
 .ii-am-root .ii-am-chat-count__generate svg,
 .ii-am-root .ii-am-chat-count__overview svg { display: block; width: 18px; height: 18px; pointer-events: none; }
+.ii-am-root .ii-am-chat-count__persona { position: relative; flex: 0 0 auto; }
+.ii-am-root .ii-am-chat-count__persona-button[data-ii-picked="true"] { box-shadow: inset 0 0 0 2px rgba(241, 229, 207, .7); }
+.ii-am-root .ii-am-chat-count__persona-face { display: grid; flex: 0 0 auto; width: 26px; height: 26px; place-items: center; border-radius: 6px; object-fit: cover; pointer-events: none; }
+.ii-am-root .ii-am-chat-count__persona-face svg { display: block; width: 20px; height: 20px; }
+.ii-am-root .ii-am-chat-count__persona-menu { max-width: min(280px, calc(100vw - 24px)); }
+.ii-am-root .ii-am-chat-count__persona-menu .ii-am-chat-count__menu-item { align-items: center; gap: 10px; }
+.ii-am-root .ii-am-chat-count__persona-menu .ii-am-chat-count__persona-face { width: 44px; height: 44px; }
+.ii-am-root .ii-am-chat-count__persona-text { display: grid; min-width: 0; gap: 3px; }
+.ii-am-root .ii-am-chat-count__persona-text > span { overflow: hidden; text-overflow: ellipsis; line-height: 1.25; }
+.ii-am-root .ii-am-chat-count__persona-detail { color: var(--ii-am-chat-muted); font-size: 12px; font-weight: 400; }
 .ii-am-root .ii-am-chat-count__generate:disabled { color: rgba(241, 229, 207, .32); cursor: default; }
 
 /* Runtime host corner (drawer launcher setting, data-ii-corner; none = bottom right). Top corners keep the toast stack

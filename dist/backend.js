@@ -4601,6 +4601,10 @@ function checkParts(raw, chatId) {
     }
   return { issues, store, history, plans, plansValid };
 }
+function picturePersona(value) {
+  const id = typeof value.picturePersonaId === "string" ? value.picturePersonaId.trim() : "";
+  return id ? { picturePersonaId: id } : {};
+}
 function normalizeChatData(value, chatId, now = new Date().toISOString()) {
   const id = text(chatId);
   if (value === undefined || value === null)
@@ -4641,7 +4645,8 @@ function normalizeChatData(value, chatId, now = new Date().toISOString()) {
       updatedAt,
       store,
       history,
-      plans: parts.plans
+      plans: parts.plans,
+      ...picturePersona(value)
     },
     issues,
     repaired: issues.length > 0
@@ -5777,6 +5782,8 @@ var RPC_METHODS = [
   "personas.list",
   "personas.saveForms",
   "personas.setSettings",
+  "personas.getForPictures",
+  "personas.setForPictures",
   "outfitImage.generate",
   "outfitImage.history",
   "outfitImage.save",
@@ -62834,6 +62841,11 @@ function mergeCharacterPrompts(primary, others) {
 function personaRecord(p) {
   return { key: p.personaId, id: p.personaId, name: p.name, ...p.avatarImageId ? { imageAsset: { key: p.avatarImageId, name: p.name, sourceType: "persona" } } : {} };
 }
+function withoutPersonaDoubles(characters, persona) {
+  const norm = (v) => v.normalize("NFKC").trim().toLowerCase();
+  const name = norm(persona?.name ?? "");
+  return characters.filter((c) => !name || c.origin !== "ai-auto" || norm(c.title) !== name);
+}
 function continuityLookbackIds(messages, target, historyId) {
   return messages.map((m, i) => i === target ? historyId : m.role === "assistant" ? `${m.id}@${m.swipeId}` : "");
 }
@@ -62958,7 +62970,7 @@ async function generateOnce(deps, req, forms) {
     const tokens = detectImageTokens(req.clean, { customImageTokenDetectors: detectors });
     const markups = detectNativeAssetMarkups2(req.clean, { customImageTokenDetectors: detectors });
     const assetHints = assetHintsFrom(tokens, markups);
-    const sourceWithCustom = withCustomCharacterMembers(source, customCharacters);
+    const sourceWithCustom = withCustomCharacterMembers(source, withoutPersonaDoubles(customCharacters, active));
     const ft = buildAnalyzerContextInputs2({
       config: amConfig,
       getConfig,
@@ -64220,7 +64232,7 @@ function createChatAnalysisManager(deps) {
           members: rawSources.flatMap((s) => s.members).filter((m) => seenMembers.has(m.key) ? false : (seenMembers.add(m.key), true))
         };
         const customCharacters = [...docs.values()].flatMap((d) => d.customCharacters);
-        const sourceWithCustom = withCustomCharacterMembers(source, customCharacters);
+        const sourceWithCustom = withCustomCharacterMembers(source, withoutPersonaDoubles(customCharacters, activePersonaInfo));
         let atelier = null;
         try {
           atelier = await atelierServiceOf(services).runtimeOverlay(config);
@@ -68291,6 +68303,16 @@ async function backendStatus(ctx) {
 function personaAvatarUrl(imageId) {
   return imageId ? `/api/v1/images/${encodeURIComponent(imageId)}?size=sm` : null;
 }
+async function picturePersonas(chatId, ctx) {
+  const [personas, chatPersona, doc] = await Promise.all([ctx.sources.listPersonas(), ctx.sources.getActivePersona(chatId, { ignorePick: true }), ctx.storage.loadChatData(chatId)]);
+  const picked = doc.picturePersonaId;
+  return {
+    chatId,
+    pickedId: picked && personas.some((p) => p.personaId === picked) ? picked : null,
+    chatPersonaId: chatPersona?.personaId ?? null,
+    personas: personas.map((p) => ({ personaId: p.personaId, name: p.name, title: p.title ?? "", description: p.description.replace(/\s+/gu, " ").trim().slice(0, 80), avatarUrl: personaAvatarUrl(p.avatarImageId) }))
+  };
+}
 var coreHandlers = {
   async "session.hello"(params, ctx) {
     if (params.protocol !== RPC_PROTOCOL_VERSION) {
@@ -68530,6 +68552,7 @@ var coreHandlers = {
       personas: personas.map((p) => ({
         personaId: p.personaId,
         name: p.name,
+        title: p.title ?? "",
         avatarUrl: personaAvatarUrl(p.avatarImageId),
         description: p.description,
         isActive: active?.personaId === p.personaId,
@@ -68553,6 +68576,17 @@ var coreHandlers = {
       return { ...config, characterPrompt: { ...config.characterPrompt, personaSettings: { ...settings, profiles: { ...settings.profiles, [personaId]: profile } } } };
     });
     return { collection, revision: formCollectionRevision(collection) };
+  },
+  "personas.getForPictures": (params, ctx) => picturePersonas(requireId(params.chatId, "chatId"), ctx),
+  async "personas.setForPictures"(params, ctx) {
+    const chatId = requireId(params.chatId, "chatId");
+    const personaId = params.personaId === null ? null : requireId(params.personaId, "personaId");
+    await ctx.sources.getChat(chatId);
+    if (personaId && !(await ctx.sources.listPersonas()).some((p) => p.personaId === personaId))
+      fail2("not-found", "That persona no longer exists.");
+    await ctx.storage.updateChatData(chatId, ({ picturePersonaId: _old, ...doc }) => ({ ...doc, ...personaId ? { picturePersonaId: personaId } : {} }));
+    ctx.events.emit("chatData.changed", { chatId, messageKeys: [] });
+    return picturePersonas(chatId, ctx);
   },
   async "personas.setSettings"(params, ctx) {
     await ctx.storage.updateConfig((config) => {
@@ -70808,7 +70842,7 @@ function createSourcesService(deps) {
       chatId: str3(dto.id),
       characterId: str3(dto.character_id),
       groupCharacterIds: group ? uniqueTrimmed(asArray2(metadata.character_ids)) : [],
-      personaId: str3(metadata.persona_id) || null,
+      personaId: str3(metadata.active_persona_id) || str3(metadata.persona_id) || null,
       metadata
     };
   }
@@ -70816,6 +70850,7 @@ function createSourcesService(deps) {
     return {
       personaId: str3(dto.id),
       name: str3(dto.name),
+      title: str3(dto.title),
       description: String(dto.description ?? ""),
       avatarImageId: str3(dto.image_id) || null,
       isDefault: dto.is_default === true,
@@ -70932,7 +70967,7 @@ function createSourcesService(deps) {
           order.push({ id, scope });
       };
       character.worldBookIds.forEach((id) => push(id, "character"));
-      const persona = await activePersona();
+      const persona = await service.getActivePersona(options.chatId);
       if (persona?.attachedWorldBookId)
         push(persona.attachedWorldBookId, "persona");
       let chat = null;
@@ -71058,11 +71093,18 @@ function createSourcesService(deps) {
         throw new RpcFailure({ code: "provider-error", message: `Could not list personas: ${errorMessage(error)}`, retryable: true });
       }
     },
-    async getActivePersona(chatId) {
+    async getActivePersona(chatId, options = {}) {
       if (chatId) {
-        const chat = await chatInfo(chatId).catch(() => null);
-        if (chat?.personaId) {
-          const dto = await host.personas.get(chat.personaId, userId).catch(() => null);
+        const [chat, picked] = await Promise.all([
+          chatInfo(chatId).catch(() => null),
+          options.ignorePick ? undefined : deps.storage?.loadChatData?.(chatId).then((d) => d.picturePersonaId, () => {
+            return;
+          })
+        ]);
+        for (const id of [picked, chat?.personaId]) {
+          if (!id)
+            continue;
+          const dto = await host.personas.get(id, userId).catch(() => null);
           if (dto)
             return toPersonaInfo(asRecord3(dto));
         }

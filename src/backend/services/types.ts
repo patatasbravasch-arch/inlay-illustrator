@@ -441,6 +441,8 @@ export interface AmSource {
 export interface PersonaInfo {
   personaId: string;
   name: string;
+  /** Short label under the name in Lumiverse; tells personas with the same name apart. */
+  title?: string;
   description: string;
   avatarImageId: string | null;
   isDefault: boolean;
@@ -486,7 +488,11 @@ export interface SourcesService {
   /** AM Source for the character (lorebook records from connected books + description pseudo lore, assets). */
   buildSource(characterId: string, document: CharacterDocument, options?: { chatId?: string }): Promise<AmSource>;
   listPersonas(): Promise<PersonaInfo[]>;
-  getActivePersona(chatId?: string): Promise<PersonaInfo | null>;
+  /**
+   * Persona of a chat: the one picked in Inlay for its pictures, else the chat's own, else Lumiverse's active one.
+   * `ignorePick` skips the first step. Without a chat: Lumiverse's active persona.
+   */
+  getActivePersona(chatId?: string, options?: { ignorePick?: boolean }): Promise<PersonaInfo | null>;
   /** Gallery (REST via bridge) + extensions.expressions + extensions.risu_asset_map + avatar + generated (owner_character_id). */
   listCharacterImages(characterId: string, options?: { includeGenerated?: boolean }): Promise<CharacterImageAsset[]>;
   /** Drop cached host data (after CHARACTER_EDITED etc.). */

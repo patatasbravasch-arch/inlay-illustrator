@@ -51,6 +51,15 @@ export const CHAT_SCENES: Record<string, PreviewScene> = {
     await sleep(100);
     await clickWhenReady(doc, ".ii-am-chat-count__mode .ii-am-chat-count__option");
   },
+  "chat-persona": async (input) => {
+    const { doc, mock } = input;
+    mock.db.personas.push({ ...mock.db.personas[0]!, personaId: "persona-3", description: "The same student, years later." });
+    for (const p of mock.db.personas) p.name = "Joon";
+    mock.db.personas[1]!.description = "A knight of the old kingdom.";
+    await chat(input);
+    await clickWhenReady(doc, ".ii-am-chat-count__toggle");
+    await clickWhenReady(doc, ".ii-am-chat-count__persona-button");
+  },
   "chat-count-range": async (input) => {
     const { doc, mock } = input;
     mock.db.chatImageGeneration = { ...mock.db.chatImageGeneration, countPolicy: { mode: "range", min: 2, max: 4, values: { fixed: 1, min: 2, max: 4 } } };

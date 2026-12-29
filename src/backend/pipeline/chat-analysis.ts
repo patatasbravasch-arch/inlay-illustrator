@@ -92,6 +92,7 @@ import {
   nativeDetectorsFor,
   personaRecord,
   speakingCharacterId,
+  withoutPersonaDoubles,
 } from "./generate.js";
 import { loadMessages, type ChatMessageView } from "./host-chat.js";
 import { formatLabel, labelError, PIPELINE_TEXT } from "./labels.js";
@@ -862,7 +863,7 @@ export function createChatAnalysisManager(deps: {
           members: rawSources.flatMap((s) => s.members).filter((m) => (seenMembers.has(m.key) ? false : (seenMembers.add(m.key), true))),
         };
         const customCharacters = [...docs.values()].flatMap((d) => d.customCharacters);
-        const sourceWithCustom = withCustomCharacterMembers(source, customCharacters as unknown[]);
+        const sourceWithCustom = withCustomCharacterMembers(source, withoutPersonaDoubles(customCharacters, activePersonaInfo) as unknown[]);
 
         let atelier: Awaited<ReturnType<ReturnType<typeof atelierServiceOf>["runtimeOverlay"]>> | null = null;
         try {

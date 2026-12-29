@@ -39,7 +39,7 @@ function setup() {
   fake.addImage({ id: "gen1", original_filename: "x.png", owner_character_id: "c1", owner_extension_identifier: "inlay_illustrator", owner_chat_id: "chat1" });
   fake.addImage({ id: "gen2", original_filename: "Alice.__am__.outfit.12345678-1234-1234-1234-123456789abc", owner_character_id: "c1", owner_extension_identifier: "inlay_illustrator" });
   fake.galleries.set("c1", [GALLERY_ITEM]);
-  return { fake, sources };
+  return { fake, sources, storage };
 }
 
 describe("AM source helpers", () => {
@@ -120,6 +120,19 @@ describe("sources service", () => {
     expect(bob.aliases).toContain("bob");
     const dana = (await sources.buildSource("c4", createEmptyCharacterDocument("c4"), { chatId: "chat1" })).members[0]!;
     expect(dana.lorebooks.find((l) => l.kind === "character-description")?.keys).toEqual(["Dana"]);
+  });
+
+  test("active persona of a chat: Inlay's pick, then the chat's own persona, then Lumiverse's; always by id", async () => {
+    const { fake, sources, storage } = setup();
+    for (const id of ["p2", "p3", "p4"]) fake.addPersona({ id, name: "Me", title: id });
+    fake.activePersonaId = "p2";
+    fake.addChat({ id: "chat3", character_id: "c1", metadata: { active_persona_id: "p3", persona_id: "p1" } });
+    const id = async (chatId?: string, options?: { ignorePick?: boolean }) => (await sources.getActivePersona(chatId, options))?.personaId;
+    expect([await id(), await id("chat1"), await id("chat3")]).toEqual(["p2", "p2", "p3"]);
+    await storage.updateChatData("chat3", (d) => ({ ...d, picturePersonaId: "p4" }));
+    expect([await id("chat3"), await id("chat3", { ignorePick: true }), await id("chat1")]).toEqual(["p4", "p3", "p2"]);
+    fake.personas.delete("p4");
+    expect(await id("chat3")).toBe("p3");
   });
 
   test("plain card names", () => {

@@ -381,6 +381,7 @@ export function pickerPaneTitle(kind: PickerKind): string {
  * Personas
  * ---------------------------------------------------------------------------------------------- */
 
-export function personaDisplayName(persona: Pick<PersonaSummary, "name">, index: number): string {
-  return persona.name.trim() || `Persona ${index + 1}`;
+export function personaDisplayName(persona: Pick<PersonaSummary, "name" | "title">, index: number): string {
+  // The title tells personas with the same name apart.
+  return [persona.name.trim() || `Persona ${index + 1}`, persona.title?.trim()].filter(Boolean).join(" · ");
 }

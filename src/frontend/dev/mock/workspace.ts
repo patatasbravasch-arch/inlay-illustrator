@@ -32,6 +32,7 @@ import type {
   OutfitImageResult,
   OutfitImageTarget,
   PersonaSummary,
+  PicturePersonaState,
   ProgressInfo,
   RowNotice
 } from "../../../shared/contract/rpc.js";
@@ -127,6 +128,15 @@ function personaSummaries(db: MockDb): PersonaSummary[] {
     profile: db.config.characterPrompt.personaSettings.profiles[p.personaId] ?? null,
     forms: personaForms(db, p.personaId)
   }));
+}
+
+function picturePersonas(db: MockDb, chatId: string): PicturePersonaState {
+  return {
+    chatId,
+    pickedId: db.picturePersonas[chatId] ?? null,
+    chatPersonaId: db.activePersonaId || null,
+    personas: db.personas.map((p) => ({ personaId: p.personaId, name: p.name, title: "", description: p.description.slice(0, 80), avatarUrl: p.avatarUrl })),
+  };
 }
 
 function targetKey(target: OutfitImageTarget, formId: string, outfitId?: string): string {
@@ -517,6 +527,12 @@ export function workspaceMockHandlers(): MockHandlers {
       setPersonaForms(ctx.db, personaId, normalizeFormCollection(collection));
       const saved = personaForms(ctx.db, personaId);
       return { collection: saved, revision: formCollectionRevision(saved) };
+    },
+    "personas.getForPictures": ({ chatId }, { db }) => picturePersonas(db, chatId),
+    "personas.setForPictures": ({ chatId, personaId }, { db }) => {
+      if (personaId) db.picturePersonas[chatId] = personaId;
+      else delete db.picturePersonas[chatId];
+      return picturePersonas(db, chatId);
     },
     "personas.setSettings": (patch, { db }) => {
       const cp = db.config.characterPrompt;

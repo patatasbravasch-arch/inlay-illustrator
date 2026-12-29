@@ -148,7 +148,17 @@ export interface WorkspaceSnapshot {
   assetMetadata?: Record<string, boolean>;
 }
 
-export interface PersonaSummary { personaId: string; name: string; avatarUrl: string | null; description: string; isActive: boolean; isBound: boolean; profile: PersonaProfile | null; forms: FormCollection }
+/** One persona of the picture persona menu. Names may repeat, so the title, description and avatar tell them apart. */
+export interface PicturePersonaOption { personaId: string; name: string; title: string; description: string; avatarUrl: string | null }
+export interface PicturePersonaState {
+  chatId: string;
+  /** Picked by hand for this chat; null = Auto. */
+  pickedId: string | null;
+  /** The persona the chat itself uses (what Auto means now). */
+  chatPersonaId: string | null;
+  personas: PicturePersonaOption[];
+}
+export interface PersonaSummary { personaId: string; name: string; title?: string; avatarUrl: string | null; description: string; isActive: boolean; isBound: boolean; profile: PersonaProfile | null; forms: FormCollection }
 
 export type AssetFilter = "all" | "candidate" | "chat" | "outfit" | "original" | "generated";
 export interface AssetListItem { asset: AssetRef; kind: AssetKind; url: string; thumbnailUrl: string; width?: number; height?: number; hasMetadata?: boolean; selected: boolean; candidate: boolean }
@@ -531,6 +541,9 @@ export interface RpcMethods {
   /* persona tab */
   "personas.list": { params: { characterId?: string }; result: { personas: PersonaSummary[] } };
   "personas.saveForms": { params: { personaId: string; collection: FormCollection; baseRevision: string }; result: { collection: FormCollection; revision: string } };
+  /** Persona used for the pictures of one chat (`personaId` null = Auto, the persona the chat uses). */
+  "personas.getForPictures": { params: { chatId: string }; result: PicturePersonaState };
+  "personas.setForPictures": { params: { chatId: string; personaId: string | null }; result: PicturePersonaState };
   "personas.setSettings": { params: { personaGender?: "male" | "female"; malePersonaPrompt?: string; malePersonaNegativePrompt?: string; selectedPersonaKey?: string }; result: Ok };
 
   /* outfit / reference image generation */
@@ -700,7 +713,7 @@ export const RPC_METHODS = [
   "assets.list", "assets.setSelection", "assets.clearSelections", "assets.setReference", "assets.inspectMetadata", "assets.clearMetadataRecords", "assets.upload", "assets.saveCrop", "assets.getUrl",
   "analysis.start", "analysis.cancel", "analysis.listActive", "autopick.get", "autopick.apply",
   "artists.list", "artists.upsertNovelAI", "artists.deleteNovelAI", "artists.upsertAnima", "artists.deleteAnima", "artists.select",
-  "personas.list", "personas.saveForms", "personas.setSettings",
+  "personas.list", "personas.saveForms", "personas.setSettings", "personas.getForPictures", "personas.setForPictures",
   "outfitImage.generate", "outfitImage.history", "outfitImage.save",
   "charxSettings.get", "charxSettings.setOverride", "charxSettings.setDefaults", "charxSettings.clearOverrides", "charxSettings.resetAll", "charxRegex.setDetectors", "character.reset",
   "logs.list", "logs.clear",

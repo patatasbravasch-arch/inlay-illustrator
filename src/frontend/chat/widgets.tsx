@@ -30,6 +30,8 @@ export const ResolutionIcon = ({ rect, auto }: { rect: { width: number; height: 
 export const CrosshairIcon = () => <svg {...svgProps}><circle cx="12" cy="12" r="7" /><path d="M12 2v5M12 17v5M2 12h5M17 12h5" /><circle cx="12" cy="12" r="1.2" /></svg>;
 /** Extension icon (drawer tab / input-bar action): opens the overlay. */
 export const OverviewIcon = () => <svg {...svgProps}><rect x="3" y="5" width="18" height="14" rx="2" /><circle cx="8" cy="10" r="2" /><path d="M21 16l-5-5L5 19" /></svg>;
+/** lucide user (persona picker without an avatar). */
+export const PersonaIcon = () => <svg {...svgProps}><circle cx="12" cy="8" r="4" /><path d="M4 21a8 8 0 0 1 16 0" /></svg>;
 /** AM 171734: lucide rotate-ccw (reroll). */
 export const RerollIcon = () => <svg {...svgProps}><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /></svg>;
 /** AM `G_e` 170949: lucide refresh-ccw-dot (retry). */

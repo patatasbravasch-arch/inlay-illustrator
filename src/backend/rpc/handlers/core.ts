@@ -38,6 +38,7 @@ import {
   type CharxSettingField,
   type InlayConfig,
   type PersonaSummary,
+  type PicturePersonaState,
 } from "../../../shared/contract/index.js";
 import { fail } from "../errors.js";
 import type { HandlerGroup, RpcContext } from "../types.js";
@@ -171,6 +172,17 @@ async function backendStatus(ctx: RpcContext): Promise<BackendStatus> {
 
 function personaAvatarUrl(imageId: string | null): string | null {
   return imageId ? `/api/v1/images/${encodeURIComponent(imageId)}?size=sm` : null;
+}
+
+async function picturePersonas(chatId: string, ctx: RpcContext): Promise<PicturePersonaState> {
+  const [personas, chatPersona, doc] = await Promise.all([ctx.sources.listPersonas(), ctx.sources.getActivePersona(chatId, { ignorePick: true }), ctx.storage.loadChatData(chatId)]);
+  const picked = doc.picturePersonaId;
+  return {
+    chatId,
+    pickedId: picked && personas.some((p) => p.personaId === picked) ? picked : null,
+    chatPersonaId: chatPersona?.personaId ?? null,
+    personas: personas.map((p) => ({ personaId: p.personaId, name: p.name, title: p.title ?? "", description: p.description.replace(/\s+/gu, " ").trim().slice(0, 80), avatarUrl: personaAvatarUrl(p.avatarImageId) })),
+  };
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -422,6 +434,7 @@ export const coreHandlers: HandlerGroup = {
         (p): PersonaSummary => ({
           personaId: p.personaId,
           name: p.name,
+          title: p.title ?? "",
           avatarUrl: personaAvatarUrl(p.avatarImageId),
           description: p.description,
           isActive: active?.personaId === p.personaId,
@@ -446,6 +459,16 @@ export const coreHandlers: HandlerGroup = {
       return { ...config, characterPrompt: { ...config.characterPrompt, personaSettings: { ...settings, profiles: { ...settings.profiles, [personaId]: profile } } } };
     });
     return { collection, revision: formCollectionRevision(collection) };
+  },
+  "personas.getForPictures": (params, ctx) => picturePersonas(requireId(params.chatId, "chatId"), ctx),
+  async "personas.setForPictures"(params, ctx) {
+    const chatId = requireId(params.chatId, "chatId");
+    const personaId = params.personaId === null ? null : requireId(params.personaId, "personaId");
+    await ctx.sources.getChat(chatId);
+    if (personaId && !(await ctx.sources.listPersonas()).some((p) => p.personaId === personaId)) fail("not-found", "That persona no longer exists.");
+    await ctx.storage.updateChatData(chatId, ({ picturePersonaId: _old, ...doc }) => ({ ...doc, ...(personaId ? { picturePersonaId: personaId } : {}) }));
+    ctx.events.emit("chatData.changed", { chatId, messageKeys: [] });
+    return picturePersonas(chatId, ctx);
   },
   async "personas.setSettings"(params, ctx) {
     await ctx.storage.updateConfig((config) => {

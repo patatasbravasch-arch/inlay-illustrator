@@ -228,6 +228,28 @@ describe("core handlers: charx settings, reset, artists, personas", () => {
     expect(createEmptyCharacterDocument("x").characterId).toBe("x");
   });
 
+  test("persona for a chat's pictures: pick, survive other chat data writes, back to Auto", async () => {
+    const { fake, call, services } = setup();
+    fake.addCharacter({ id: "c1" });
+    fake.addPersona({ id: "p1", name: "Me", title: "Knight", image_id: "img1" });
+    fake.addPersona({ id: "p2", name: "Me", description: "A\n  thief." });
+    fake.activePersonaId = "p1";
+    fake.addChat({ id: "chat1", character_id: "c1" });
+    expect(await call("personas.getForPictures", { chatId: "chat1" })).toEqual({
+      chatId: "chat1", pickedId: null, chatPersonaId: "p1",
+      personas: [
+        { personaId: "p1", name: "Me", title: "Knight", description: "", avatarUrl: "/api/v1/images/img1?size=sm" },
+        { personaId: "p2", name: "Me", title: "", description: "A thief.", avatarUrl: null },
+      ],
+    });
+    expect(await call("personas.setForPictures", { chatId: "chat1", personaId: "p2" })).toMatchObject({ pickedId: "p2", chatPersonaId: "p1" });
+    await services.storage.updateChatData("chat1", (d) => ({ ...d, plans: {} }));
+    expect((await services.sources.getActivePersona("chat1"))?.personaId).toBe("p2");
+    await expect(call("personas.setForPictures", { chatId: "chat1", personaId: "gone" })).rejects.toMatchObject({ error: { code: "not-found" } });
+    expect(await call("personas.setForPictures", { chatId: "chat1", personaId: null })).toMatchObject({ pickedId: null });
+    expect("picturePersonaId" in (await services.storage.loadChatData("chat1"))).toBe(false);
+  });
+
   test("workspace.listCharacters", async () => {
     const { fake, call } = setup();
     fake.addCharacter({ id: "c1", name: "Alice" });

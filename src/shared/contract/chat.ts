@@ -1123,6 +1123,8 @@ export interface ChatDataDocument {
   store: ChatStore;
   history: HistoryTree;
   plans: Record<string, IllustrationPlan>;
+  /** Lumiverse persona picked by hand for this chat's pictures. Absent = the persona the chat uses. */
+  picturePersonaId?: string;
 }
 
 /** Top-level keys of older documents that are accepted and dropped (no issue, no repair write). */
@@ -1205,6 +1207,12 @@ function checkParts(raw: Record<string, unknown>, chatId: string): CheckedParts 
   return { issues, store, history, plans, plansValid };
 }
 
+/** The hand-picked persona; anything but a non-empty string means "no pick". */
+function picturePersona(value: Record<string, unknown>): Pick<ChatDataDocument, "picturePersonaId"> {
+  const id = typeof value.picturePersonaId === "string" ? value.picturePersonaId.trim() : "";
+  return id ? { picturePersonaId: id } : {};
+}
+
 export type ChatDataValidationResult = { ok: true; data: ChatDataDocument } | { ok: false; issues: ChatDataIssue[] };
 
 /** Strict validation (no repair). On success returns the normalized document. */
@@ -1218,7 +1226,7 @@ export function validateChatData(value: unknown, chatId?: string): ChatDataValid
     issues.push({ part: "document", code: "chat-id", path: "$.chatId", message: "chatId must match the chat that owns the document." });
   if (typeof value.updatedAt !== "string" || Number.isNaN(Date.parse(value.updatedAt)))
     issues.push({ part: "document", code: "updated-at", path: "$.updatedAt", message: "updatedAt must be an ISO date string." });
-  const extra = Object.keys(value).filter((k) => !["schema", "version", "chatId", "updatedAt", "store", "history", "plans", ...LEGACY_IGNORED_KEYS].includes(k));
+  const extra = Object.keys(value).filter((k) => !["schema", "version", "chatId", "updatedAt", "store", "history", "plans", "picturePersonaId", ...LEGACY_IGNORED_KEYS].includes(k));
   for (const k of extra) issues.push({ part: "document", code: "unexpected-field", path: `$.${k}`, message: "Unknown document field." });
   if (!id) return { ok: false, issues };
   const parts = checkParts(value, id);
@@ -1234,6 +1242,7 @@ export function validateChatData(value: unknown, chatId?: string): ChatDataValid
       store: parts.store,
       history: parts.history,
       plans: parts.plans,
+      ...picturePersona(value),
     },
   };
 }
@@ -1289,6 +1298,7 @@ export function normalizeChatData(value: unknown, chatId: string, now: string = 
       store,
       history,
       plans: parts.plans,
+      ...picturePersona(value),
     },
     issues,
     repaired: issues.length > 0,

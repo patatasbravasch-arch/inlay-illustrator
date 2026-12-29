@@ -590,6 +590,38 @@ describe("pipeline end to end over the real engine", () => {
     }
   }, 30000);
 
+  test("personas with the same name: the picture uses the active one, not an old AI-made character under that name", async () => {
+    setEngineEnv(seededEnv(9));
+    try {
+      const look = (hair: string) => ({ defaultFormId: "form_default", forms: [{ id: "form_default", label: hair, gender: "male", humanlike: true, basePromptGroups: { "hair.color": [hair] }, defaultOutfitId: "", outfits: [] }] });
+      const double = { id: "character_00000000-0000-4000-8000-000000000001", title: "shouta ", recognitionKeys: ["Shouta"], appearanceDescription: "", origin: "ai-auto" as const };
+      const mine = { ...double, id: "character_00000000-0000-4000-8000-000000000002", title: "Alice", recognitionKeys: ["Alice"] };
+      const fx = createPipelineFixture({
+        config: {
+          image: { provider: "novelai", model: "nai-diffusion-5-full", connectionId: "img-1" },
+          runtime: { generationAutoRetryCount: 0 },
+          characterPrompt: { personaSettings: { profiles: { "a-twin": { forms: look("green hair") }, "persona-1": { forms: look("purple hair") }, "z-twin": { forms: look("orange hair") } } } },
+        } as never,
+      });
+      const base = fx.personas[0]!;
+      fx.personas.unshift({ ...base, personaId: "a-twin" });
+      fx.personas.push({ ...base, personaId: "z-twin" });
+      await fx.services.storage.updateCharacterDocument("char-1", (d) => ({ ...d, customCharacters: [double, mine], characterPrompt: { ...d.characterPrompt, characterForms: { [double.id]: look("green hair"), [mine.id]: look("silver hair") } as never } }));
+      fx.llmReplies.push((request: LlmCompleteRequest) => scriptedV5Analyzer(request));
+      const { pipeline } = createPipelineModule(fx.services);
+      await pipeline.handleGenerationEnded({ chatId: CHAT_ID, messageId: "m1", generationType: "normal" });
+      await waitFor(() => finished(fx).length > 0, 20000);
+      expect(finished(fx)[0]!.error).toBeUndefined();
+      const last = fx.llmRequests[0]!.messages.at(-1)!.content as string;
+      const sent = JSON.parse(last.slice(last.indexOf("{"))) as Record<"actor_candidates" | "actor_candidate_overlay", Array<{ name: string }>>;
+      expect([...sent.actor_candidates, ...sent.actor_candidate_overlay].map((c) => c.name)).toEqual(["Shouta", "Alice"]);
+      expect(JSON.stringify(fx.imageRequests[0])).toContain("purple hair");
+      pipeline.dispose();
+    } finally {
+      setEngineEnv(null);
+    }
+  }, 30000);
+
   test("Asset Maid 0.9.93.2 sends freeform as text on Vertex and other connections", async () => {
     const freeformOf = async (target: { provider: string; model: string } | Error) => {
       setEngineEnv(seededEnv(9));
