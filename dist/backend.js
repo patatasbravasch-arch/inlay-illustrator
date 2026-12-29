@@ -4603,7 +4603,9 @@ function checkParts(raw, chatId) {
 }
 function picturePersona(value) {
   const id = typeof value.picturePersonaId === "string" ? value.picturePersonaId.trim() : "";
-  return id ? { picturePersonaId: id } : {};
+  const raw = isRecord2(value.picturePersonaForms) ? value.picturePersonaForms : {};
+  const forms = Object.entries(raw).filter((e) => !!e[0].trim() && typeof e[1] === "string" && !!e[1].trim());
+  return { ...id ? { picturePersonaId: id } : {}, ...forms.length ? { picturePersonaForms: Object.fromEntries(forms) } : {} };
 }
 function normalizeChatData(value, chatId, now = new Date().toISOString()) {
   const id = text(chatId);
@@ -5784,6 +5786,7 @@ var RPC_METHODS = [
   "personas.setSettings",
   "personas.getForPictures",
   "personas.setForPictures",
+  "personas.setFormForPictures",
   "outfitImage.generate",
   "outfitImage.history",
   "outfitImage.save",
@@ -62575,6 +62578,28 @@ function bakeMessage(input) {
   return { text, changed: text !== input.content, orphanSlotIndices };
 }
 
+// src/backend/pipeline/persona-look.ts
+function applyPersonaLook(inputs, personaId, data) {
+  const formId = personaId ? data.picturePersonaForms?.[personaId] : undefined;
+  const key = inputs.analyzerPersonaPromptKey;
+  const form = formId ? inputs.analyzerPersonaCandidates.find((c) => c.key === key)?.appearanceForms.find((f) => f.formId === formId) : undefined;
+  if (!formId || !form)
+    return { inputs, picked: false };
+  const only = (list) => list.map((c) => c.key === key ? { ...c, defaultFormId: formId, appearanceForms: [form] } : c);
+  const outfits = (list) => list.filter((o) => o.lorebook_prompt_key !== key || (o.form_id || "form_default") === formId);
+  return {
+    picked: true,
+    inputs: {
+      ...inputs,
+      analyzerPersonaCandidates: only(inputs.analyzerPersonaCandidates),
+      v5PersonaCatalogCandidates: only(inputs.v5PersonaCatalogCandidates),
+      analyzerOutfitCandidates: outfits(inputs.analyzerOutfitCandidates),
+      v5OutfitCatalogCandidates: outfits(inputs.v5OutfitCatalogCandidates),
+      analyzerPersonaDefaultOutfitId: form.defaultOutfitId
+    }
+  };
+}
+
 // src/backend/pipeline/labels.ts
 var PHASE_LABELS = Object.freeze({
   "waiting-chat": { en: "Waiting for reply", ko: "응답 대기" },
@@ -62971,7 +62996,7 @@ async function generateOnce(deps, req, forms) {
     const markups = detectNativeAssetMarkups2(req.clean, { customImageTokenDetectors: detectors });
     const assetHints = assetHintsFrom(tokens, markups);
     const sourceWithCustom = withCustomCharacterMembers(source, withoutPersonaDoubles(customCharacters, active));
-    const ft = buildAnalyzerContextInputs2({
+    const { inputs: ft, picked: lookPicked } = applyPersonaLook(buildAnalyzerContextInputs2({
       config: amConfig,
       getConfig,
       continuity: hr,
@@ -62983,7 +63008,7 @@ async function generateOnce(deps, req, forms) {
       source: sourceWithCustom,
       activePersona,
       personaRecords
-    });
+    }), active?.personaId, req.chatData);
     const freeCharacters = ne.freeCharacterGenerationEnabled && !!auto;
     const evidence = await resolveIdentityEvidence({
       candidates: ft.analyzerIdentityCandidates,
@@ -63021,7 +63046,7 @@ async function generateOnce(deps, req, forms) {
       forwardAbort();
     else
       req.signal.addEventListener("abort", forwardAbort, { once: true });
-    const formWatch = !config.runtime.formDetectionDisabled && !req.revision && (forms.allowProposals || forms.created.length) ? createRunFormWatch(assembled.context, { created: forms.created, allowProposals: forms.allowProposals, stop: () => runAbort.abort(formRestartAbort()) }) : undefined;
+    const formWatch = !config.runtime.formDetectionDisabled && !req.revision && (forms.allowProposals || forms.created.length) ? createRunFormWatch(assembled.context, { created: forms.created, allowProposals: forms.allowProposals && !lookPicked, stop: () => runAbort.abort(formRestartAbort()) }) : undefined;
     const revisionImage = req.revision?.image && await services.llm.supportsVision().catch(() => false) ? [await req.revision.image()] : [];
     if (req.signal.aborted)
       throw new DOMException("Image generation preparation was cancelled.", "AbortError");
@@ -64272,7 +64297,7 @@ function createChatAnalysisManager(deps) {
           const text = typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((p) => p.type === "text" ? p.text : "").join("") : "";
           return text.trim() ? [{ role: m.role === "assistant" ? "assistant" : "user", content: text }] : [];
         });
-        const ft = buildAnalyzerContextInputs2({
+        const { inputs: ft } = applyPersonaLook(buildAnalyzerContextInputs2({
           config: amConfig,
           getConfig: () => amConfig,
           continuity,
@@ -64284,7 +64309,7 @@ function createChatAnalysisManager(deps) {
           source: sourceWithCustom,
           activePersona,
           personaRecords
-        });
+        }), activePersonaInfo?.personaId, chatData);
         const prepared = engine.prepareAnalysisFor?.(runtime);
         const v5Runtime = prepared?.analyzer?.runtime ?? getSharedV5RuleRuntime();
         const resolvedAnalysis = prepared?.analysis ?? resolveAnalysisDirections2(runtime);
@@ -68304,13 +68329,19 @@ function personaAvatarUrl(imageId) {
   return imageId ? `/api/v1/images/${encodeURIComponent(imageId)}?size=sm` : null;
 }
 async function picturePersonas(chatId, ctx) {
-  const [personas, chatPersona, doc] = await Promise.all([ctx.sources.listPersonas(), ctx.sources.getActivePersona(chatId, { ignorePick: true }), ctx.storage.loadChatData(chatId)]);
+  const [config, personas, chatPersona, doc] = await Promise.all([ctx.storage.loadConfig(), ctx.sources.listPersonas(), ctx.sources.getActivePersona(chatId, { ignorePick: true }), ctx.storage.loadChatData(chatId)]);
   const picked = doc.picturePersonaId;
+  const settings = normalizePersonaSettings(config.characterPrompt.personaSettings);
+  const looks = (personaId) => {
+    const forms = resolvePersonaForms(settings, config.characterPrompt.personaGender, personaId).forms.map((f) => ({ id: f.id, label: f.label.trim() || f.id }));
+    const pickedForm = doc.picturePersonaForms?.[personaId];
+    return { forms, pickedFormId: forms.find((f) => f.id === pickedForm)?.id ?? null };
+  };
   return {
     chatId,
     pickedId: picked && personas.some((p) => p.personaId === picked) ? picked : null,
     chatPersonaId: chatPersona?.personaId ?? null,
-    personas: personas.map((p) => ({ personaId: p.personaId, name: p.name, title: p.title ?? "", description: p.description.replace(/\s+/gu, " ").trim().slice(0, 80), avatarUrl: personaAvatarUrl(p.avatarImageId) }))
+    personas: personas.map((p) => ({ personaId: p.personaId, name: p.name, title: p.title ?? "", description: p.description.replace(/\s+/gu, " ").trim().slice(0, 80), avatarUrl: personaAvatarUrl(p.avatarImageId), ...looks(p.personaId) }))
   };
 }
 var coreHandlers = {
@@ -68585,6 +68616,23 @@ var coreHandlers = {
     if (personaId && !(await ctx.sources.listPersonas()).some((p) => p.personaId === personaId))
       fail2("not-found", "That persona no longer exists.");
     await ctx.storage.updateChatData(chatId, ({ picturePersonaId: _old, ...doc }) => ({ ...doc, ...personaId ? { picturePersonaId: personaId } : {} }));
+    ctx.events.emit("chatData.changed", { chatId, messageKeys: [] });
+    return picturePersonas(chatId, ctx);
+  },
+  async "personas.setFormForPictures"(params, ctx) {
+    const chatId = requireId(params.chatId, "chatId");
+    const personaId = requireId(params.personaId, "personaId");
+    const formId = params.formId === null ? null : requireId(params.formId, "formId");
+    await ctx.sources.getChat(chatId);
+    const persona = (await picturePersonas(chatId, ctx)).personas.find((p) => p.personaId === personaId);
+    if (!persona)
+      fail2("not-found", "That persona no longer exists.");
+    if (formId && !persona.forms.some((f) => f.id === formId))
+      fail2("not-found", "That look no longer exists.");
+    await ctx.storage.updateChatData(chatId, ({ picturePersonaForms, ...doc }) => {
+      const { [personaId]: _old, ...rest } = picturePersonaForms ?? {};
+      return { ...doc, picturePersonaForms: formId ? { ...rest, [personaId]: formId } : rest };
+    });
     ctx.events.emit("chatData.changed", { chatId, messageKeys: [] });
     return picturePersonas(chatId, ctx);
   },

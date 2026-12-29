@@ -88,6 +88,7 @@ import { saveProposedForms, type FormRestart, type SavedForm } from "./form-save
 import { openAutoGeneration, type AutoGeneration } from "./auto.js";
 import type { ChatMessageView } from "./host-chat.js";
 import { cleanMessageContent } from "./markup.js";
+import { applyPersonaLook } from "./persona-look.js";
 import { formatLabel, PIPELINE_TEXT } from "./labels.js";
 
 type Rec = Record<string, unknown>;
@@ -600,7 +601,7 @@ async function generateOnce(deps: GeneratorDeps, req: GenerateMessageRequest, fo
     const assetHints = assetHintsFrom(tokens, markups);
 
     const sourceWithCustom = withCustomCharacterMembers(source, withoutPersonaDoubles(customCharacters, active) as unknown[]);
-    const ft = buildAnalyzerContextInputs({
+    const { inputs: ft, picked: lookPicked } = applyPersonaLook(buildAnalyzerContextInputs({
       config: amConfig,
       getConfig,
       continuity: hr as unknown as ContextContinuityState,
@@ -612,7 +613,7 @@ async function generateOnce(deps: GeneratorDeps, req: GenerateMessageRequest, fo
       source: sourceWithCustom,
       activePersona,
       personaRecords,
-    });
+    }), active?.personaId, req.chatData);
 
     // Free character generation: per-character setting + the store (E1t 169564). The readiness check (AM d1t 168807)
     // always passes with V5, the only analysis profile since AM 0.9.90.
@@ -654,11 +655,12 @@ async function generateOnce(deps: GeneratorDeps, req: GenerateMessageRequest, fo
     // Keep this pass on the separate analyzer, including its outfit reuse and proposal handling.
     const outfitIndex = req.chatAnalysis || config.runtime.outfitAwarenessDisabled ? undefined : createRunOutfitIndex(assembled.context);
     // Inlay form layer: the analyzer may report a lasting body change; its reply then stops this run for a restart.
+    // Not with a hand-picked look: the persona's other forms are hidden, so the analyzer would recreate them.
     if (req.signal.aborted) forwardAbort();
     else req.signal.addEventListener("abort", forwardAbort, { once: true });
     const formWatch =
       !config.runtime.formDetectionDisabled && !req.revision && (forms.allowProposals || forms.created.length)
-        ? createRunFormWatch(assembled.context, { created: forms.created, allowProposals: forms.allowProposals, stop: () => runAbort.abort(formRestartAbort()) })
+        ? createRunFormWatch(assembled.context, { created: forms.created, allowProposals: forms.allowProposals && !lookPicked, stop: () => runAbort.abort(formRestartAbort()) })
         : undefined;
     const revisionImage = req.revision?.image && (await services.llm.supportsVision().catch(() => false)) ? [await req.revision.image()] : [];
     if (req.signal.aborted) throw new DOMException("Image generation preparation was cancelled.", "AbortError");

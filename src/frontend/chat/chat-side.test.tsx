@@ -669,6 +669,25 @@ describe("chat side (DOM, dev mock)", () => {
     expect(calls(r, "personas.setForPictures")[0]!.params).toMatchObject({ personaId: "persona-2" });
   });
 
+  test("toolbar persona menu lists the looks of the persona in use and picks one", async () => {
+    const r = rig();
+    const look = (id: string, label: string) => ({ id, label, gender: "male", humanlike: true, basePromptGroups: {}, outfits: [] });
+    r.mock.db.config.characterPrompt.personaSettings.profiles["persona-2"] = { forms: { defaultFormId: "form_default", forms: [look("form_default", "Regular"), look("form_wolf", "Wolf")] } } as never;
+    await r.app.init();
+    (await until(() => q(".ii-am-chat-count__toggle"))).click();
+    (await until(() => q(".ii-am-chat-count__persona-button"))).click();
+    expect(q("[data-ii-look]")).toBeNull();
+    // Picking a persona with several looks keeps the menu open and shows them.
+    (await until(() => q('[data-ii-persona-id="persona-2"]'))).click();
+    const wolf = await until(() => q('[data-ii-look="form_wolf"]'));
+    expect([...doc.querySelectorAll("[data-ii-look]")].map((b) => [b.textContent, b.getAttribute("aria-checked")])).toEqual([["Auto: from the scene", "true"], ["Regular", "false"], ["Wolf", "false"]]);
+    await until(() => !(wolf as HTMLButtonElement).disabled);
+    wolf.click();
+    await until(() => calls(r, "personas.setFormForPictures").length === 1);
+    expect(calls(r, "personas.setFormForPictures")[0]!.params).toMatchObject({ personaId: "persona-2", formId: "form_wolf" });
+    expect(q(".ii-am-chat-count__persona-menu")).toBeNull();
+  });
+
   test("toolbar scene menu lists the Maid Atelier directing guidelines and selects through the Atelier", async () => {
     const r = rig();
     await r.app.init();

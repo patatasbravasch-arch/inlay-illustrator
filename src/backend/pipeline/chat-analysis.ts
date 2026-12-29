@@ -94,6 +94,7 @@ import {
   speakingCharacterId,
   withoutPersonaDoubles,
 } from "./generate.js";
+import { applyPersonaLook } from "./persona-look.js";
 import { loadMessages, type ChatMessageView } from "./host-chat.js";
 import { formatLabel, labelError, PIPELINE_TEXT } from "./labels.js";
 import { cleanMessageContent, messageSlots, stripForInterceptor } from "./markup.js";
@@ -924,7 +925,7 @@ export function createChatAnalysisManager(deps: {
           return text.trim() ? [{ role: m.role === "assistant" ? "assistant" : "user", content: text }] : [];
         });
 
-        const ft = buildAnalyzerContextInputs({
+        const { inputs: ft } = applyPersonaLook(buildAnalyzerContextInputs({
           config: amConfig,
           getConfig: () => amConfig,
           continuity: continuity as unknown as ContextContinuityState,
@@ -936,7 +937,7 @@ export function createChatAnalysisManager(deps: {
           source: sourceWithCustom,
           activePersona,
           personaRecords,
-        });
+        }), activePersonaInfo?.personaId, chatData);
 
         const prepared = engine.prepareAnalysisFor?.(runtime);
         const v5Runtime =

@@ -238,8 +238,8 @@ describe("core handlers: charx settings, reset, artists, personas", () => {
     expect(await call("personas.getForPictures", { chatId: "chat1" })).toEqual({
       chatId: "chat1", pickedId: null, chatPersonaId: "p1",
       personas: [
-        { personaId: "p1", name: "Me", title: "Knight", description: "", avatarUrl: "/api/v1/images/img1?size=sm" },
-        { personaId: "p2", name: "Me", title: "", description: "A thief.", avatarUrl: null },
+        { personaId: "p1", name: "Me", title: "Knight", description: "", avatarUrl: "/api/v1/images/img1?size=sm", forms: [{ id: "form_default", label: expect.any(String) }], pickedFormId: null },
+        { personaId: "p2", name: "Me", title: "", description: "A thief.", avatarUrl: null, forms: [{ id: "form_default", label: expect.any(String) }], pickedFormId: null },
       ],
     });
     expect(await call("personas.setForPictures", { chatId: "chat1", personaId: "p2" })).toMatchObject({ pickedId: "p2", chatPersonaId: "p1" });
@@ -247,6 +247,13 @@ describe("core handlers: charx settings, reset, artists, personas", () => {
     expect((await services.sources.getActivePersona("chat1"))?.personaId).toBe("p2");
     await expect(call("personas.setForPictures", { chatId: "chat1", personaId: "gone" })).rejects.toMatchObject({ error: { code: "not-found" } });
     expect(await call("personas.setForPictures", { chatId: "chat1", personaId: null })).toMatchObject({ pickedId: null });
+    // Looks are kept per persona.
+    await call("personas.setFormForPictures", { chatId: "chat1", personaId: "p1", formId: "form_default" });
+    const both = await call("personas.setFormForPictures", { chatId: "chat1", personaId: "p2", formId: "form_default" });
+    expect(both.personas.map((p) => p.pickedFormId)).toEqual(["form_default", "form_default"]);
+    await expect(call("personas.setFormForPictures", { chatId: "chat1", personaId: "p1", formId: "gone" })).rejects.toMatchObject({ error: { code: "not-found" } });
+    expect((await call("personas.setFormForPictures", { chatId: "chat1", personaId: "p1", formId: null })).personas.map((p) => p.pickedFormId)).toEqual([null, "form_default"]);
+    expect((await services.storage.loadChatData("chat1")).picturePersonaForms).toEqual({ p2: "form_default" });
     expect("picturePersonaId" in (await services.storage.loadChatData("chat1"))).toBe(false);
   });
 

@@ -149,7 +149,11 @@ export interface WorkspaceSnapshot {
 }
 
 /** One persona of the picture persona menu. Names may repeat, so the title, description and avatar tell them apart. */
-export interface PicturePersonaOption { personaId: string; name: string; title: string; description: string; avatarUrl: string | null }
+export interface PicturePersonaOption { personaId: string; name: string; title: string; description: string; avatarUrl: string | null;
+  /** Looks (appearance forms) of the persona in Inlay, and the one picked for this chat; null = chosen from the scene. */
+  forms: Array<{ id: string; label: string }>;
+  pickedFormId: string | null;
+}
 export interface PicturePersonaState {
   chatId: string;
   /** Picked by hand for this chat; null = Auto. */
@@ -544,6 +548,8 @@ export interface RpcMethods {
   /** Persona used for the pictures of one chat (`personaId` null = Auto, the persona the chat uses). */
   "personas.getForPictures": { params: { chatId: string }; result: PicturePersonaState };
   "personas.setForPictures": { params: { chatId: string; personaId: string | null }; result: PicturePersonaState };
+  /** Look of one persona in the pictures of one chat (`formId` null = chosen from the scene). */
+  "personas.setFormForPictures": { params: { chatId: string; personaId: string; formId: string | null }; result: PicturePersonaState };
   "personas.setSettings": { params: { personaGender?: "male" | "female"; malePersonaPrompt?: string; malePersonaNegativePrompt?: string; selectedPersonaKey?: string }; result: Ok };
 
   /* outfit / reference image generation */
@@ -713,7 +719,7 @@ export const RPC_METHODS = [
   "assets.list", "assets.setSelection", "assets.clearSelections", "assets.setReference", "assets.inspectMetadata", "assets.clearMetadataRecords", "assets.upload", "assets.saveCrop", "assets.getUrl",
   "analysis.start", "analysis.cancel", "analysis.listActive", "autopick.get", "autopick.apply",
   "artists.list", "artists.upsertNovelAI", "artists.deleteNovelAI", "artists.upsertAnima", "artists.deleteAnima", "artists.select",
-  "personas.list", "personas.saveForms", "personas.setSettings", "personas.getForPictures", "personas.setForPictures",
+  "personas.list", "personas.saveForms", "personas.setSettings", "personas.getForPictures", "personas.setForPictures", "personas.setFormForPictures",
   "outfitImage.generate", "outfitImage.history", "outfitImage.save",
   "charxSettings.get", "charxSettings.setOverride", "charxSettings.setDefaults", "charxSettings.clearOverrides", "charxSettings.resetAll", "charxRegex.setDetectors", "character.reset",
   "logs.list", "logs.clear",

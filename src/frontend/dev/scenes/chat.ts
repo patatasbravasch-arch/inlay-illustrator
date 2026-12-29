@@ -55,6 +55,9 @@ export const CHAT_SCENES: Record<string, PreviewScene> = {
     const { doc, mock } = input;
     mock.db.personas.push({ ...mock.db.personas[0]!, personaId: "persona-3", description: "The same student, years later." });
     for (const p of mock.db.personas) p.name = "Joon";
+    const look = (id: string, label: string) => ({ id, label, gender: "female", humanlike: true, basePromptGroups: {}, outfits: [] });
+    mock.db.config.characterPrompt.personaSettings.profiles["persona-1"] = { forms: { defaultFormId: "form_default", forms: [look("form_default", "Petite Black Crown-Braided Hair Hazel Eyes"), look("form_wolf", "Wolf"), look("form_tiger", "Tiger demi"), look("form_disguise", "Disguise")] } } as never;
+    mock.db.pictureLooks["chat-1:persona-1"] = "form_wolf";
     mock.db.personas[1]!.description = "A knight of the old kingdom.";
     await chat(input);
     await clickWhenReady(doc, ".ii-am-chat-count__toggle");

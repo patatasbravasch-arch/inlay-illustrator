@@ -1125,6 +1125,8 @@ export interface ChatDataDocument {
   plans: Record<string, IllustrationPlan>;
   /** Lumiverse persona picked by hand for this chat's pictures. Absent = the persona the chat uses. */
   picturePersonaId?: string;
+  /** Look (appearance form id) picked by hand for this chat's pictures, by persona id. Absent = chosen from the scene. */
+  picturePersonaForms?: Record<string, string>;
 }
 
 /** Top-level keys of older documents that are accepted and dropped (no issue, no repair write). */
@@ -1207,10 +1209,12 @@ function checkParts(raw: Record<string, unknown>, chatId: string): CheckedParts 
   return { issues, store, history, plans, plansValid };
 }
 
-/** The hand-picked persona; anything but a non-empty string means "no pick". */
-function picturePersona(value: Record<string, unknown>): Pick<ChatDataDocument, "picturePersonaId"> {
+/** The hand-picked persona and looks; anything but a non-empty string means "no pick". */
+function picturePersona(value: Record<string, unknown>): Pick<ChatDataDocument, "picturePersonaId" | "picturePersonaForms"> {
   const id = typeof value.picturePersonaId === "string" ? value.picturePersonaId.trim() : "";
-  return id ? { picturePersonaId: id } : {};
+  const raw = isRecord(value.picturePersonaForms) ? value.picturePersonaForms : {};
+  const forms = Object.entries(raw).filter((e): e is [string, string] => !!e[0].trim() && typeof e[1] === "string" && !!e[1].trim());
+  return { ...(id ? { picturePersonaId: id } : {}), ...(forms.length ? { picturePersonaForms: Object.fromEntries(forms) } : {}) };
 }
 
 export type ChatDataValidationResult = { ok: true; data: ChatDataDocument } | { ok: false; issues: ChatDataIssue[] };
@@ -1226,7 +1230,7 @@ export function validateChatData(value: unknown, chatId?: string): ChatDataValid
     issues.push({ part: "document", code: "chat-id", path: "$.chatId", message: "chatId must match the chat that owns the document." });
   if (typeof value.updatedAt !== "string" || Number.isNaN(Date.parse(value.updatedAt)))
     issues.push({ part: "document", code: "updated-at", path: "$.updatedAt", message: "updatedAt must be an ISO date string." });
-  const extra = Object.keys(value).filter((k) => !["schema", "version", "chatId", "updatedAt", "store", "history", "plans", "picturePersonaId", ...LEGACY_IGNORED_KEYS].includes(k));
+  const extra = Object.keys(value).filter((k) => !["schema", "version", "chatId", "updatedAt", "store", "history", "plans", "picturePersonaId", "picturePersonaForms", ...LEGACY_IGNORED_KEYS].includes(k));
   for (const k of extra) issues.push({ part: "document", code: "unexpected-field", path: `$.${k}`, message: "Unknown document field." });
   if (!id) return { ok: false, issues };
   const parts = checkParts(value, id);

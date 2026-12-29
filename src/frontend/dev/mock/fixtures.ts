@@ -68,6 +68,8 @@ export interface MockDb {
   personas: MockPersona[];
   /** Persona picked for the pictures, by chat id. */
   picturePersonas: Record<string, string>;
+  /** Look picked for the pictures, by `<chat id>:<persona id>`. */
+  pictureLooks: Record<string, string>;
   activePersonaId: string | null;
   logs: RuntimeLogEntry[];
   /** Free space for area mock modules (chat data, jobs, ...). */
@@ -204,6 +206,7 @@ export function createMockDb(): MockDb {
     characters,
     documents: { [c1]: doc1 },
     picturePersonas: {},
+    pictureLooks: {},
     personas: [
       { personaId: "persona-1", name: "Joon", avatarUrl: svgImage("Joon", 30, 256, 256), description: "A transfer student." },
       { personaId: "persona-2", name: "Hana", avatarUrl: null, description: "" }

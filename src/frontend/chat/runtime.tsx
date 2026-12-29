@@ -351,11 +351,11 @@ function usePicturePersona(app: AppController, chatId: string, open: boolean) {
     void app.call("personas.getForPictures", { chatId }).then((next) => { if (id === request.current) setState(next); }, () => undefined);
     return () => { request.current += 1; };
   }, [app, chatId, open, revision]);
-  const pick = async (personaId: string | null) => {
-    if (saving || personaId === (state?.pickedId ?? null)) return;
+  const save = async (send: () => Promise<PicturePersonaState>) => {
+    if (saving) return;
     setSaving(true);
     try {
-      const next = await app.call("personas.setForPictures", { chatId, personaId });
+      const next = await send();
       request.current += 1;
       setState(next);
     } catch (error) {
@@ -364,7 +364,11 @@ function usePicturePersona(app: AppController, chatId: string, open: boolean) {
       setSaving(false);
     }
   };
-  return { state, saving, pick };
+  const pick = async (personaId: string | null) => {
+    if (personaId !== (state?.pickedId ?? null)) await save(() => app.call("personas.setForPictures", { chatId, personaId }));
+  };
+  const pickLook = (personaId: string, formId: string | null) => save(() => app.call("personas.setFormForPictures", { chatId, personaId, formId }));
+  return { state, saving, pick, pickLook };
 }
 
 function PersonaFace({ persona }: { persona: PicturePersonaOption | undefined }) {
@@ -390,8 +394,10 @@ function CountPanel({ app, settings, config, chatId, generateLatest, openOvervie
   const failedValue = useRef<ChatImageGenerationSettings | null>(null);
   const execution = useExecutionSettings(app, config);
   const persona = usePicturePersona(app, chatId, expanded);
-  const personas = persona.state?.personas ?? [];
-  const shownPersona = personas.find((p) => p.personaId === (persona.state?.pickedId ?? persona.state?.chatPersonaId));
+  const allPersonas = persona.state?.personas ?? [];
+  const shownPersona = allPersonas.find((p) => p.personaId === (persona.state?.pickedId ?? persona.state?.chatPersonaId));
+  // The persona in use comes first, so its looks need no scrolling.
+  const personas = shownPersona ? [shownPersona, ...allPersonas.filter((p) => p !== shownPersona)] : allPersonas;
   const limits = countLimits(config.ui.developerModeEnabled);
   const view: CountView = countView(settings, limits);
   // The directing menu reads the Maid Atelier library (loaded once; `atelier.changed` keeps it current).
@@ -502,7 +508,7 @@ function CountPanel({ app, settings, config, chatId, generateLatest, openOvervie
     place();
     win.addEventListener("resize", place);
     return () => win.removeEventListener("resize", place);
-  }, [expanded, menu, position?.x, position?.y, view.mode, sceneLabel, failed]);
+  }, [expanded, menu, position?.x, position?.y, view.mode, sceneLabel, failed, persona.state]);
 
   const style = floating ? floatingStyle(position ?? null) : undefined;
   return (
@@ -552,7 +558,7 @@ function CountPanel({ app, settings, config, chatId, generateLatest, openOvervie
                 <OverviewIcon />
               </button>
             ) : null}
-            {personas.length > 1 ? (
+            {personas.length > 1 || personas.some((p) => p.forms.length > 1) ? (
               <span class="ii-am-chat-count__persona">
                 <button
                   type="button"
@@ -561,7 +567,7 @@ function CountPanel({ app, settings, config, chatId, generateLatest, openOvervie
                   title={COUNT_LABELS.persona}
                   aria-haspopup="menu"
                   aria-expanded={menu === "persona"}
-                  data-ii-picked={persona.state?.pickedId ? "true" : undefined}
+                  data-ii-picked={persona.state?.pickedId || shownPersona?.pickedFormId ? "true" : undefined}
                   onClick={() => setMenu(menu === "persona" ? "none" : "persona")}
                 >
                   <PersonaFace persona={shownPersona} />
@@ -571,15 +577,27 @@ function CountPanel({ app, settings, config, chatId, generateLatest, openOvervie
                     <button type="button" role="menuitemradio" aria-checked={!persona.state?.pickedId} class="ii-am-chat-count__menu-item" disabled={persona.saving} onClick={() => { setMenu("none"); void persona.pick(null); }}>
                       {COUNT_LABELS.personaAuto}
                     </button>
-                    {personas.map((p) => (
-                      <button key={p.personaId} type="button" role="menuitemradio" aria-checked={persona.state?.pickedId === p.personaId} class="ii-am-chat-count__menu-item" data-ii-persona-id={p.personaId} disabled={persona.saving} onClick={() => { setMenu("none"); void persona.pick(p.personaId); }}>
+                    {personas.map((p) => [
+                      <button key={p.personaId} type="button" role="menuitemradio" aria-checked={persona.state?.pickedId === p.personaId} class="ii-am-chat-count__menu-item" data-ii-persona-id={p.personaId} disabled={persona.saving}
+                        onClick={() => { if (p.forms.length < 2) setMenu("none"); void persona.pick(p.personaId); }}>
                         <PersonaFace persona={p} />
                         <span class="ii-am-chat-count__persona-text">
                           <span>{p.name}</span>
                           {p.title || p.description ? <span class="ii-am-chat-count__persona-detail">{p.title || p.description}</span> : null}
                         </span>
-                      </button>
-                    ))}
+                      </button>,
+                      // The looks of the persona in use, so a persona and its look are picked in one go.
+                      p === shownPersona && p.forms.length > 1 ? (
+                        <div key={`${p.personaId}:looks`} class="ii-am-chat-count__persona-looks" role="group" aria-label={COUNT_LABELS.personaLook}>
+                          {[{ id: null, label: COUNT_LABELS.personaLookAuto }, ...p.forms].map((form) => (
+                            <button key={form.id ?? ""} type="button" role="menuitemradio" aria-checked={p.pickedFormId === form.id} class="ii-am-chat-count__menu-item" data-ii-look={form.id ?? "auto"} disabled={persona.saving}
+                              onClick={() => { setMenu("none"); if (p.pickedFormId !== form.id) void persona.pickLook(p.personaId, form.id); }}>
+                              <span class="ii-am-chat-count__persona-look">{form.label}</span>
+                            </button>
+                          ))}
+                        </div>
+                      ) : null,
+                    ])}
                   </div>
                 ) : null}
               </span>

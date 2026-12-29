@@ -175,13 +175,19 @@ function personaAvatarUrl(imageId: string | null): string | null {
 }
 
 async function picturePersonas(chatId: string, ctx: RpcContext): Promise<PicturePersonaState> {
-  const [personas, chatPersona, doc] = await Promise.all([ctx.sources.listPersonas(), ctx.sources.getActivePersona(chatId, { ignorePick: true }), ctx.storage.loadChatData(chatId)]);
+  const [config, personas, chatPersona, doc] = await Promise.all([ctx.storage.loadConfig(), ctx.sources.listPersonas(), ctx.sources.getActivePersona(chatId, { ignorePick: true }), ctx.storage.loadChatData(chatId)]);
   const picked = doc.picturePersonaId;
+  const settings = normalizePersonaSettings(config.characterPrompt.personaSettings);
+  const looks = (personaId: string) => {
+    const forms = resolvePersonaForms(settings, config.characterPrompt.personaGender, personaId).forms.map((f) => ({ id: f.id, label: f.label.trim() || f.id }));
+    const pickedForm = doc.picturePersonaForms?.[personaId];
+    return { forms, pickedFormId: forms.find((f) => f.id === pickedForm)?.id ?? null };
+  };
   return {
     chatId,
     pickedId: picked && personas.some((p) => p.personaId === picked) ? picked : null,
     chatPersonaId: chatPersona?.personaId ?? null,
-    personas: personas.map((p) => ({ personaId: p.personaId, name: p.name, title: p.title ?? "", description: p.description.replace(/\s+/gu, " ").trim().slice(0, 80), avatarUrl: personaAvatarUrl(p.avatarImageId) })),
+    personas: personas.map((p) => ({ personaId: p.personaId, name: p.name, title: p.title ?? "", description: p.description.replace(/\s+/gu, " ").trim().slice(0, 80), avatarUrl: personaAvatarUrl(p.avatarImageId), ...looks(p.personaId) })),
   };
 }
 
@@ -467,6 +473,21 @@ export const coreHandlers: HandlerGroup = {
     await ctx.sources.getChat(chatId);
     if (personaId && !(await ctx.sources.listPersonas()).some((p) => p.personaId === personaId)) fail("not-found", "That persona no longer exists.");
     await ctx.storage.updateChatData(chatId, ({ picturePersonaId: _old, ...doc }) => ({ ...doc, ...(personaId ? { picturePersonaId: personaId } : {}) }));
+    ctx.events.emit("chatData.changed", { chatId, messageKeys: [] });
+    return picturePersonas(chatId, ctx);
+  },
+  async "personas.setFormForPictures"(params, ctx) {
+    const chatId = requireId(params.chatId, "chatId");
+    const personaId = requireId(params.personaId, "personaId");
+    const formId = params.formId === null ? null : requireId(params.formId, "formId");
+    await ctx.sources.getChat(chatId);
+    const persona = (await picturePersonas(chatId, ctx)).personas.find((p) => p.personaId === personaId);
+    if (!persona) fail("not-found", "That persona no longer exists.");
+    if (formId && !persona.forms.some((f) => f.id === formId)) fail("not-found", "That look no longer exists.");
+    await ctx.storage.updateChatData(chatId, ({ picturePersonaForms, ...doc }) => {
+      const { [personaId]: _old, ...rest } = picturePersonaForms ?? {};
+      return { ...doc, picturePersonaForms: formId ? { ...rest, [personaId]: formId } : rest };
+    });
     ctx.events.emit("chatData.changed", { chatId, messageKeys: [] });
     return picturePersonas(chatId, ctx);
   },

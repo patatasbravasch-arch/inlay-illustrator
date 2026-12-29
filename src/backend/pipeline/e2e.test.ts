@@ -622,6 +622,62 @@ describe("pipeline end to end over the real engine", () => {
     }
   }, 30000);
 
+  test.each([["form_wolf", "wolf ears", ["form_wolf"], false], ["gone", "brown hair", ["form_default", "form_wolf"], true]] as const)("a look picked for the chat's persona (%s): only that form is offered and drawn; a deleted one means Auto", async (formId, drawn, offered, proposals) => {
+    setEngineEnv(seededEnv(9));
+    try {
+      const form = (id: string, tag: string) => ({ id, label: id, gender: "male", humanlike: true, basePromptGroups: { "head.other": [tag] }, defaultOutfitId: `${id}-o`, outfits: [{ id: `${id}-o`, label: `${id} clothes`, top: `${id} shirt` }] });
+      const fx = createPipelineFixture({
+        config: {
+          image: { provider: "novelai", model: "nai-diffusion-5-full", connectionId: "img-1" },
+          runtime: { generationAutoRetryCount: 0 },
+          characterPrompt: { personaSettings: { profiles: { "persona-1": { forms: { defaultFormId: "form_default", forms: [form("form_default", "brown hair"), form("form_wolf", "wolf ears")] } } } } },
+        } as never,
+      });
+      await fx.services.storage.updateChatData(CHAT_ID, (d) => ({ ...d, picturePersonaForms: { "persona-1": formId } }));
+      fx.llmReplies.push((request: LlmCompleteRequest) => {
+        const reply = JSON.parse(scriptedV5Analyzer(request));
+        // With several forms the analyzer has to name one.
+        if (offered.length > 1) reply.illustrations[0].actor_roster[0].formRef = "form.1";
+        return JSON.stringify(reply);
+      });
+      const { pipeline } = createPipelineModule(fx.services);
+      await pipeline.handleGenerationEnded({ chatId: CHAT_ID, messageId: "m1", generationType: "normal" });
+      await waitFor(() => finished(fx).length > 0, 20000);
+      expect(finished(fx)[0]!.error).toBeUndefined();
+      const last = fx.llmRequests[0]!.messages.at(-1)!.content as string;
+      const sent = JSON.parse(last.slice(last.indexOf("{")));
+      const text = JSON.stringify([sent.actor_candidates, sent.appearance_catalog]);
+      expect(sent.actor_candidates[0].forms).toHaveLength(offered.length);
+      expect(["form_default", "form_wolf"].filter((label) => JSON.stringify(sent.actor_candidates[0].forms).includes(label))).toEqual([...offered]);
+      expect(text.includes("form_default clothes")).toBe(proposals);
+      expect(JSON.stringify(fx.llmRequests[0]!.messages).includes("form_proposals")).toBe(proposals);
+      expect(JSON.stringify(fx.imageRequests[0]!.novelai?.characters)).toContain(drawn);
+      pipeline.dispose();
+    } finally {
+      setEngineEnv(null);
+    }
+  }, 30000);
+
+  test("Simultaneous mode offers only the look picked for the chat's persona", async () => {
+    const form = (id: string) => ({ id, label: `look-${id}`, gender: "male", humanlike: true, basePromptGroups: { "head.other": [id] }, outfits: [] });
+    const fx = createPipelineFixture({
+      messages: [{ id: "u1", content: "Walk to school.", is_user: true }],
+      chatImageGeneration: { illustrationSource: "chat", autoGenerationEnabled: true, countPolicy: fixedCountPolicy(1) },
+      config: { characterPrompt: { personaSettings: { profiles: { "persona-1": { forms: { defaultFormId: "form_default", forms: [form("form_default"), form("form_wolf")] } } } } } } as never,
+    });
+    const { pipeline } = createPipelineModule(fx.services);
+    const ask = async (generationId: string) => JSON.stringify(await pipeline.interceptRequest([{ role: "user", content: "Walk to school." }], { chatId: CHAT_ID, generationId, generationType: "normal", isDryRun: false, userId: "user-1" } as never));
+    try {
+      const auto = await ask("g1");
+      expect([auto.includes("look-form_default"), auto.includes("look-form_wolf")]).toEqual([true, true]);
+      await fx.services.storage.updateChatData(CHAT_ID, (d) => ({ ...d, picturePersonaForms: { "persona-1": "form_wolf" } }));
+      const picked = await ask("g2");
+      expect([picked.includes("look-form_default"), picked.includes("look-form_wolf")]).toEqual([false, true]);
+    } finally {
+      pipeline.dispose();
+    }
+  });
+
   test("Asset Maid 0.9.93.2 sends freeform as text on Vertex and other connections", async () => {
     const freeformOf = async (target: { provider: string; model: string } | Error) => {
       setEngineEnv(seededEnv(9));

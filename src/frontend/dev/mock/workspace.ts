@@ -135,7 +135,7 @@ function picturePersonas(db: MockDb, chatId: string): PicturePersonaState {
     chatId,
     pickedId: db.picturePersonas[chatId] ?? null,
     chatPersonaId: db.activePersonaId || null,
-    personas: db.personas.map((p) => ({ personaId: p.personaId, name: p.name, title: "", description: p.description.slice(0, 80), avatarUrl: p.avatarUrl })),
+    personas: db.personas.map((p) => ({ personaId: p.personaId, name: p.name, title: "", description: p.description.slice(0, 80), avatarUrl: p.avatarUrl, forms: personaForms(db, p.personaId).forms.map((f) => ({ id: f.id, label: f.label })), pickedFormId: db.pictureLooks[`${chatId}:${p.personaId}`] ?? null })),
   };
 }
 
@@ -532,6 +532,11 @@ export function workspaceMockHandlers(): MockHandlers {
     "personas.setForPictures": ({ chatId, personaId }, { db }) => {
       if (personaId) db.picturePersonas[chatId] = personaId;
       else delete db.picturePersonas[chatId];
+      return picturePersonas(db, chatId);
+    },
+    "personas.setFormForPictures": ({ chatId, personaId, formId }, { db }) => {
+      if (formId) db.pictureLooks[`${chatId}:${personaId}`] = formId;
+      else delete db.pictureLooks[`${chatId}:${personaId}`];
       return picturePersonas(db, chatId);
     },
     "personas.setSettings": (patch, { db }) => {

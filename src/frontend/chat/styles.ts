@@ -615,6 +615,8 @@ export const CHAT_SIDE_CSS = String.raw`
 .ii-am-root .ii-am-chat-count__persona-menu { max-width: min(280px, calc(100vw - 24px)); }
 .ii-am-root .ii-am-chat-count__persona-menu .ii-am-chat-count__menu-item { align-items: center; gap: 10px; }
 .ii-am-root .ii-am-chat-count__persona-menu .ii-am-chat-count__persona-face { width: 44px; height: 44px; }
+.ii-am-root .ii-am-chat-count__persona-looks { display: grid; margin: 2px 0 4px 31px; padding-left: 8px; border-left: 2px solid rgba(241, 229, 207, .25); }
+.ii-am-root .ii-am-chat-count__persona-look { white-space: normal; overflow-wrap: anywhere; line-height: 1.25; }
 .ii-am-root .ii-am-chat-count__persona-text { display: grid; min-width: 0; gap: 3px; }
 .ii-am-root .ii-am-chat-count__persona-text > span { overflow: hidden; text-overflow: ellipsis; line-height: 1.25; }
 .ii-am-root .ii-am-chat-count__persona-detail { color: var(--ii-am-chat-muted); font-size: 12px; font-weight: 400; }
