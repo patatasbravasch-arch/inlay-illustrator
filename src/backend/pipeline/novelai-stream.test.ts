@@ -1,3 +1,4 @@
+import { TWO_HANDS_CHAT } from "./two-hands.js";
 import { describe, expect, test } from "bun:test";
 import inputs from "../../engine/__fixtures__/v5/inputs.json";
 import { atelierServiceOf } from "../services/atelier.js";
@@ -91,6 +92,7 @@ async function setup(count: number, options: Record<string, boolean> = enabled, 
   const injected = await pipeline.interceptRequest([{ role: "user", content: user.content }], { ...start, userId: "user" } as never);
   if (!("breakdown" in injected) || !injected.breakdown) throw new Error("No chat specification");
   const spec = String(injected.messages[injected.breakdown[0]!.messageIndex]!.content);
+  expect(spec).toContain(TWO_HANDS_CHAT);
   const payload = JSON.parse(spec.slice(spec.indexOf('{"analyzer_catalog"'), spec.lastIndexOf("}") + 1));
   const turn = String(injected.messages[injected.breakdown[1]!.messageIndex]!.content);
   const data = JSON.parse(turn.slice(turn.indexOf("{")));

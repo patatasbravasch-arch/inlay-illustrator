@@ -52187,6 +52187,51 @@ function readLayoutEdit(original, input) {
   return value;
 }
 
+// src/backend/pipeline/two-hands.ts
+var TWO_HANDS = `Hands and held objects
+A person has two hands, and each holds one thing. Before writing object tags and poses, assign every held item to the left or right hand. If the text gives someone more than that, keep the one or two items this moment is about and leave the others out of every tag and sentence, or rest them on a visible surface. This overrides completeness.
+An arm holding a bag, box or bundle does only that: it wraps around the outside, or the hand grips the top or handles. Never give the same arm a second object. In the pose, say which hand has which item and keep that whole forearm in view, in front of the object. Write only what is visible, never this rule or a negation.`;
+var TWO_HANDS_CHAT = `The next rule applies only inside the hidden illustration JSON. It never changes the visible story.
+` + TWO_HANDS;
+var object = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+var PHASES = new Set(["v5-split-initial", "v5-split-detail", "v5-interaction-led"]);
+function addRule(messages) {
+  const at = messages.findIndex((m) => object(m) && m.role === "system" && (typeof m.content === "string" || Array.isArray(m.content)));
+  if (at < 0)
+    return messages;
+  const message = messages[at];
+  const content = typeof message.content === "string" ? message.content + `
+
+` + TWO_HANDS : [...message.content, { type: "text", text: TWO_HANDS }];
+  return messages.map((m, i) => i === at ? { ...m, content } : m);
+}
+function addToPartition(partition) {
+  if (!object(partition) || !Array.isArray(partition.cacheSegments) || !Array.isArray(partition.liveMessages))
+    return partition;
+  let done = false;
+  const cacheSegments = partition.cacheSegments.map((segment) => {
+    if (done || !object(segment) || !Array.isArray(segment.messages))
+      return segment;
+    const messages = addRule(segment.messages);
+    if (messages === segment.messages)
+      return segment;
+    done = true;
+    return { ...segment, messages };
+  });
+  return { ...partition, cacheSegments, liveMessages: done ? partition.liveMessages : addRule(partition.liveMessages) };
+}
+function withTwoHands(client) {
+  return {
+    async complete(config, messages, options) {
+      const phase = object(options?.diagnostic) ? options.diagnostic.phase : undefined;
+      if (typeof phase !== "string" || !PHASES.has(phase))
+        return client.complete(config, messages, options);
+      const partition = options?.cachePartition;
+      return client.complete(config, addRule(messages), partition ? { ...options, cachePartition: addToPartition(partition) } : options);
+    }
+  };
+}
+
 // src/backend/pipeline/layout-direction.ts
 var staging = {
   everyday: [1, "Stage the exact task. Separate its tool from the user, trace the working arm into the handle, and show the supporting hand where visible. Keep some room for the ordinary setting."],
@@ -52460,7 +52505,7 @@ function createAnimaDirector(services, req, snapshot, source, label, previewSize
           settings: req.config.analysis,
           retries: Math.min(2, req.config.runtime.generationAutoRetryCount),
           messages: [
-            { role: "system", content: [contract, ...rules].join(`
+            { role: "system", content: [contract, TWO_HANDS, ...rules].join(`
 
 `) },
             { role: "user", content: JSON.stringify({ recent, previous, shots }) }
@@ -56474,7 +56519,7 @@ function restoreNames(body, roster) {
 }
 
 // src/backend/pipeline/novelai-direction.ts
-var object = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+var object2 = (value) => !!value && typeof value === "object" && !Array.isArray(value);
 var text5 = (value) => typeof value === "string" ? value.trim() : "";
 var plan = `Edit the passage into a sequence of illustrations worth lingering over. What makes THIS telling of the story unusual? Seek the precise paragraph where something changes. A difficult action, a joke, a private look or a trivial household gesture can carry an entire image. Choose the beat that actually happens, not observers reacting in its place. Let one scene breathe before another hits. If two illustrations would communicate the same thing at thumbnail size, find a more revealing instant. Preserve explicit requests.
 For each scene_intent, name the single visible thing that earns the picture and why it matters. Build the cast around it. Keep required participants, distinguish a presence from a mention, and let incidental people stay outside the composition when allowed. State who holds, wears, discards or touches an important object in that instant. Use matching existing characters first. Give new ones recognizable silhouettes and stable, source-grounded traits. Keep fleeting poses, props and expressions out of permanent identity.`;
@@ -56510,7 +56555,7 @@ function mediumInstruction(monochrome) {
 function directChatContract(contract, options) {
   const payload = contract.inlinePayload;
   const response = payload.response_contract;
-  if (!object(response) || !object(response.illustration))
+  if (!object2(response) || !object2(response.illustration))
     return contract;
   const instruction = [
     "# Illustration direction",
@@ -56549,10 +56594,10 @@ var shotSchema = {
   }
 };
 function extendSchema(schema) {
-  if (!object(schema) || !object(schema.properties))
+  if (!object2(schema) || !object2(schema.properties))
     return schema;
   const illustrations = schema.properties.illustrations;
-  if (!object(illustrations) || !object(illustrations.items) || !object(illustrations.items.properties))
+  if (!object2(illustrations) || !object2(illustrations.items) || !object2(illustrations.items.properties))
     return schema;
   const old = illustrations.items;
   const items = { ...old, properties: { ...illustrations.items.properties, art_direction: shotSchema } };
@@ -56565,7 +56610,7 @@ function withContract(content, stage, context, roster) {
   const header = HEADER.exec(content)?.[0] ?? "";
   try {
     const body = JSON.parse(content.slice(header.length));
-    if (!object(body))
+    if (!object2(body))
       return content;
     const include = context && (Array.isArray(body.scene) || typeof body.scene === "string");
     if (include)
@@ -56578,7 +56623,7 @@ function withContract(content, stage, context, roster) {
           ids.set(s.before, s.slot_number);
       }
       body.scene = body.scene.map((v, i) => typeof v === "string" && ids.has(i) ? "⟦" + ids.get(i) + "⟧ " + v : v);
-    } else if (stage === "frame" && object(body.response_contract) && object(body.response_contract.illustration)) {
+    } else if (stage === "frame" && object2(body.response_contract) && object2(body.response_contract.illustration)) {
       body.response_contract.illustration.art_direction = { ...spec, type: "object", required: ["focus", "tags", "caption"] };
       if (typeof body.phase_contract === "string")
         body.phase_contract += " Include art_direction inside each successful illustration.";
@@ -56599,15 +56644,15 @@ function directMessages(messages, instruction, stage, context, roster) {
       return { ...m, content: edit(m.content) };
     if (!Array.isArray(m.content))
       return m;
-    return { ...m, content: m.content.map((part) => object(part) && typeof part.text === "string" ? { ...part, text: edit(part.text) } : part) };
+    return { ...m, content: m.content.map((part) => object2(part) && typeof part.text === "string" ? { ...part, text: edit(part.text) } : part) };
   });
 }
 function directPartition(partition, instruction, stage, context, roster) {
-  if (!object(partition) || !Array.isArray(partition.cacheSegments) || !Array.isArray(partition.liveMessages))
+  if (!object2(partition) || !Array.isArray(partition.cacheSegments) || !Array.isArray(partition.liveMessages))
     return partition;
   return {
     ...partition,
-    cacheSegments: partition.cacheSegments.map((segment) => object(segment) && Array.isArray(segment.messages) ? { ...segment, messages: directMessages(segment.messages, instruction, stage) } : segment),
+    cacheSegments: partition.cacheSegments.map((segment) => object2(segment) && Array.isArray(segment.messages) ? { ...segment, messages: directMessages(segment.messages, instruction, stage) } : segment),
     liveMessages: directMessages(partition.liveMessages, instruction, stage, context, roster)
   };
 }
@@ -56617,7 +56662,7 @@ function visualTags(input, limit) {
   return [...new Set(values.flatMap((v) => text5(v).split(/[,;\n]/u)).map((v) => v.trim().replace(/_/gu, " ")).filter((v) => v && v.length <= 48 && !control.test(v) && !/[:()[\]]/u.test(v)))].slice(0, limit);
 }
 function readShot(value) {
-  if (!object(value))
+  if (!object2(value))
     return;
   const caption = text5(value.caption).replace(/\s+/gu, " ");
   if (caption.length < 16 || caption.length > 440 || control.test(caption))
@@ -56670,7 +56715,7 @@ function implicitOutfits(item, locks) {
     return item;
   let changed = false;
   const clean = (a) => {
-    if (typeof a?.actorId !== "string" || !object(a.outfit) || !a.outfit.id || a.outfit.id !== defaults.get(a.actorId) || Object.keys(a.outfit).length !== 1)
+    if (typeof a?.actorId !== "string" || !object2(a.outfit) || !a.outfit.id || a.outfit.id !== defaults.get(a.actorId) || Object.keys(a.outfit).length !== 1)
       return a;
     const { outfit: _outfit, ...rest } = a;
     changed = true;
@@ -56692,7 +56737,7 @@ class ArtDirection {
     this.monochrome = monochrome;
     this.roster = roster;
     this.identities = identities;
-    if (!object(chat))
+    if (!object2(chat))
       return;
     const user = text5(chat.current_user_input).slice(-8000);
     const previous = user.length < 8000 ? text5(chat.previous_assistant_response).slice(user.length - 8000) : "";
@@ -56703,19 +56748,19 @@ class ArtDirection {
       };
   }
   collect(result, messages = []) {
-    const body = object(result.parsed) && Array.isArray(result.parsed.illustrations) ? result.parsed : recoverDetails(result.raw);
-    if (!object(body) || !Array.isArray(body.illustrations))
+    const body = object2(result.parsed) && Array.isArray(result.parsed.illustrations) ? result.parsed : recoverDetails(result.raw);
+    if (!object2(body) || !Array.isArray(body.illustrations))
       return result;
     const payload = readV5Payload(messages);
     const locks = payload?.locked_plan;
     const assigned = Array.isArray(payload?.assigned_slots) ? new Set(payload.assigned_slots) : undefined;
-    const locked = object(locks) && Array.isArray(locks.illustrations) ? locks.illustrations : [];
+    const locked = object2(locks) && Array.isArray(locks.illustrations) ? locks.illustrations : [];
     const seen = new Set;
     let changed = body !== result.parsed;
     const illustrations = body.illustrations.map((item) => {
-      if (!object(item))
+      if (!object2(item))
         return item;
-      if (object(locks)) {
+      if (object2(locks)) {
         const fixed = implicitOutfits(item, locks);
         if (fixed !== item) {
           changed = true;
@@ -56752,11 +56797,11 @@ class ArtDirection {
 function withArtDirection(client, runs) {
   return {
     async complete(config, messages, options = {}) {
-      const key = object(options.diagnostic) ? options.diagnostic.sessionId : undefined;
+      const key = object2(options.diagnostic) ? options.diagnostic.sessionId : undefined;
       const run = typeof key === "string" ? runs.get(key) : undefined;
       if (!run)
         return client.complete(config, messages, options);
-      const phase = object(options.diagnostic) ? options.diagnostic.phase : "";
+      const phase = object2(options.diagnostic) ? options.diagnostic.phase : "";
       const initial = phase === "v5-split-initial";
       const single = phase === "v5-interaction-led";
       if (!initial && !single && phase !== "v5-split-detail")
@@ -56768,8 +56813,8 @@ function withArtDirection(client, runs) {
       if (!payload)
         return client.complete(config, messages, options);
       const response = payload.response_contract;
-      const placement = object(response) && object(response.illustration) && response.illustration.frame_placement;
-      const comic = object(payload.analyzer_catalog) && payload.analyzer_catalog.presentation === "comic" || object(placement) && "comicPanels" in placement || /comic (?:is the active presentation mode|(?:page )?is active|page mode is active)/iu.test(system);
+      const placement = object2(response) && object2(response.illustration) && response.illustration.frame_placement;
+      const comic = object2(payload.analyzer_catalog) && payload.analyzer_catalog.presentation === "comic" || object2(placement) && "comicPanels" in placement || /comic (?:is the active presentation mode|(?:page )?is active|page mode is active)/iu.test(system);
       const stage = initial ? "plan" : comic ? "page" : "frame";
       const material = mediumInstruction(run.monochrome);
       let instruction = initial ? [comic ? pagePlan : plan, slotMarkers].join(`
@@ -56993,7 +57038,11 @@ function createRefiner(services, req, direction, signal, outfits, streamCache) {
         settings: { ...req.config.analysis, timeoutMs: Math.min(req.config.analysis.timeoutMs, 60000) },
         messages: [{ role: "system", content: direction.identities ? brief + `
 
-The setting field is already fixed in the final picture. Respect its location, surfaces, time, weather and light. Choose a viewpoint inside it. Do not add contradictory tags, repeat setting tags or use negative instructions as tags. A subject with a signature field already has a fixed published character tag. Let that identity carry the design. Signature lists the most distinctive appearance keys. Keep the defining features that the camera can see. Prioritize unusual eyes, severe facial structure, face and body coverings, and iconic accessories over generic anatomy or an invented wardrobe. Preserve a visibly mature, gaunt or weathered face even in intimate scenes. Spend about 4–7 keys TOTAL on this subject. Let the published tag supply the standard costume. Keep story-specific clothing changes and the few garment details needed to make the action read. Preserve the depicted form. Avoid restating the name or adding a competing design in the caption.` : brief }, { role: "user", content }]
+The setting field is already fixed in the final picture. Respect its location, surfaces, time, weather and light. Choose a viewpoint inside it. Do not add contradictory tags, repeat setting tags or use negative instructions as tags. A subject with a signature field already has a fixed published character tag. Let that identity carry the design. Signature lists the most distinctive appearance keys. Keep the defining features that the camera can see. Prioritize unusual eyes, severe facial structure, face and body coverings, and iconic accessories over generic anatomy or an invented wardrobe. Preserve a visibly mature, gaunt or weathered face even in intimate scenes. Spend about 4–7 keys TOTAL on this subject. Let the published tag supply the standard costume. Keep story-specific clothing changes and the few garment details needed to make the action read. Preserve the depicted form. Avoid restating the name or adding a competing design in the caption.
+
+` + TWO_HANDS : brief + `
+
+` + TWO_HANDS }, { role: "user", content }]
       }, { signal: stop });
       return list4(rec11(reply.parsed).frames).map(rec11);
     } catch {
@@ -57099,7 +57148,7 @@ The setting field is already fixed in the final picture. Respect its location, s
 }
 
 // src/backend/pipeline/novelai-early.ts
-var object2 = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+var object3 = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 var short = (v, max) => typeof v === "string" && !!v.trim() && v.length <= max && !/[\p{C}]/u.test(v);
 function firstRoster(text) {
   if (text.length > 14000 || text.includes("[[/AM-"))
@@ -57129,7 +57178,7 @@ function firstRoster(text) {
   let body;
   try {
     body = JSON.parse(raw);
-    if (!object2(body) || JSON.stringify(body) !== raw || Object.keys(body).length !== 2)
+    if (!object3(body) || JSON.stringify(body) !== raw || Object.keys(body).length !== 2)
       return;
   } catch {
     return;
@@ -57138,17 +57187,17 @@ function firstRoster(text) {
   if (!Array.isArray(group) || group.length < 1 || group.length > 4 || !Array.isArray(frames) || frames.length !== 1)
     return;
   const first = frames[0];
-  if (!object2(first) || Object.keys(first).length !== 1 || !Array.isArray(first.actor_roster) || first.actor_roster.length !== group.length)
+  if (!object3(first) || Object.keys(first).length !== 1 || !Array.isArray(first.actor_roster) || first.actor_roster.length !== group.length)
     return;
   let tagged = false;
   for (const [i, proposal] of group.entries()) {
     const id = "free_" + (i + 1), actor = first.actor_roster[i];
-    if (!object2(proposal) || proposal.candidateKey !== id || !short(proposal.label, 112) || !short(proposal.sex, 20) || Object.keys(proposal).some((k) => !["candidateKey", "label", "tags", "sex", "instruction", "profile"].includes(k)))
+    if (!object3(proposal) || proposal.candidateKey !== id || !short(proposal.label, 112) || !short(proposal.sex, 20) || Object.keys(proposal).some((k) => !["candidateKey", "label", "tags", "sex", "instruction", "profile"].includes(k)))
       return;
-    if (!object2(actor) || actor.candidateKey !== id || actor.actorId !== "actor_" + (i + 1) || Object.keys(actor).length !== 2)
+    if (!object3(actor) || actor.candidateKey !== id || actor.actorId !== "actor_" + (i + 1) || Object.keys(actor).length !== 2)
       return;
     const profile = proposal.profile;
-    if (!object2(profile) || !Array.isArray(profile.recognitionKeys) || !object2(profile.basePromptGroups) || profile.recognitionKeys.length > 5 || !profile.recognitionKeys.every((s) => short(s, 96)))
+    if (!object3(profile) || !Array.isArray(profile.recognitionKeys) || !object3(profile.basePromptGroups) || profile.recognitionKeys.length > 5 || !profile.recognitionKeys.every((s) => short(s, 96)))
       return;
     if (Object.keys(profile).some((k) => !["recognitionKeys", "formLabel", "humanlike", "basePromptGroups", "defaultOutfit"].includes(k)) || Object.keys(profile.basePromptGroups).some((k) => /^identity[._-]character_tag$/iu.test(k.normalize("NFKC").trim()) && k !== "identity.character_tag"))
       return;
@@ -57257,7 +57306,7 @@ class EarlyIdentity {
         if (target.provider !== entry.target.provider || target.model !== entry.target.model || target.connection !== entry.target.connection)
           return;
         const answer = await entry.pending;
-        if (stop.aborted || !answer || answer.model !== target.model || answer.connectionId !== target.connection || !object2(answer.parsed) || !Array.isArray(answer.parsed.cast))
+        if (stop.aborted || !answer || answer.model !== target.model || answer.connectionId !== target.connection || !object3(answer.parsed) || !Array.isArray(answer.parsed.cast))
           return;
         return answer;
       };
@@ -63555,11 +63604,11 @@ var suffixes = ["SLOT]]", "SETUP]]", "V5:", "V5]]"].flatMap((name) => Array.from
 var partial = "\\[\\[/?(?:|A|AM|AM[-_](?:" + [...new Set(suffixes)].join("|") + "))$";
 var stringBody = String.raw`(?:[^"\\\r\n]|\\[^\r\n])*`;
 var atom = '[^{}"]|"' + stringBody + '"';
-var object3 = "\\{(?:" + atom + ")*\\}";
+var object4 = "\\{(?:" + atom + ")*\\}";
 for (let level = 1;level < 12; level++)
-  object3 = "\\{(?:" + atom + "|" + object3 + ")*\\}";
+  object4 = "\\{(?:" + atom + "|" + object4 + ")*\\}";
 var compact = String.raw`[ \t]*(?:\r?\n[ \t]*)?\{[^\r\n]*\}[ \t]*(?:${closing}(?=[ \t]*(?:\r?\n|$))|(?=\r?\n[ \t]*[^\s,}\]\[]))`;
-var complete = "[ \\t\\r\\n]*" + object3 + "(?:[ \\t\\r\\n]*(?:" + closing + "|\\[$|" + partial + ")|[ \\t]*(?=\\r?\\n|$))";
+var complete = "[ \\t\\r\\n]*" + object4 + "(?:[ \\t\\r\\n]*(?:" + closing + "|\\[$|" + partial + ")|[ \\t]*(?=\\r?\\n|$))";
 var quotedPrefix = '"' + stringBody + String.raw`(?:"|\\?(?=\r?\n|$))`;
 var unfinished = '(?:[^"]|' + quotedPrefix + ")*?(?:" + closing + "|(?=\\r?\\n[ \\t]*" + opening + ")|$)";
 var CHAT_ANALYSIS_HIDE_REGEX = "(?:^|\\r?\\n)[ \\t]*(?:" + opening + "(?:" + compact + "|" + complete + "|" + unfinished + ")|" + partial + ")";
@@ -64342,7 +64391,10 @@ function createChatAnalysisManager(deps) {
             visualContinuity: ft.visualContinuity
           }
         };
-        const contract = buildV5ChatAnalysisContract2(v5Runtime, contractInput);
+        const built = buildV5ChatAnalysisContract2(v5Runtime, contractInput);
+        const contract = { ...built, instructions: built.instructions + `
+
+` + TWO_HANDS_CHAT };
         const chatArt = engineProvider === "novelai" ? startChatArt(config, imageTarget, rec15(userDirections).scenePresetId, primaryDoc?.characterPrompt.selectedArtistId) : undefined;
         const { specification, turn: turnPrompt } = renderV5ChatAnalysisPrompt2(chatArt ? chatArtContract(contract, chatArt, contractInput.context, requestMessages) : contract);
         const firstNonSystem = stripped.findIndex((m) => m.role !== "system");
@@ -67590,7 +67642,7 @@ function createEnginePort(services, options = {}) {
     if (current)
       return current;
     const engine = (options.createEngine ?? createAssetMaidEngine)({
-      analyzerClient: withFormAwareness(withOutfitAwareness(withArtDirection(services.llm.analyzerClient({ purpose: "analyzer" }), artRuns), outfitRuns, (n) => services.log.append("info", "pipeline", `Analyzer request: outfit parts of ${n} registered outfit(s) added.`), (repairs) => services.log.append("warn", "pipeline", `Analyzer reply: ${repairs.length} outfit proposal problem(s) repaired instead of failing the analysis.`, repairs.map((r) => `${r.proposalKey || "inline proposal"} for ${r.candidateKey || "(no character)"}: ${r.action}, ${r.reason}`).join("; "))), formRuns, (proposals, rejected) => services.log.append("info", "pipeline", `Analyzer reply: ${proposals.length} new appearance form(s) proposed for a lasting body change; the analysis starts again with them.`, [...proposals.map((p) => `${p.candidateKey}: "${p.label}"${p.copyFrom ? ` (look of ${p.copyFrom.candidateKey})` : ""}${p.evidence ? `, ${p.evidence}` : ""}`), ...rejected.map((r) => `not used, ${r}`)].join("; "))),
+      analyzerClient: withFormAwareness(withOutfitAwareness(withArtDirection(withTwoHands(services.llm.analyzerClient({ purpose: "analyzer" })), artRuns), outfitRuns, (n) => services.log.append("info", "pipeline", `Analyzer request: outfit parts of ${n} registered outfit(s) added.`), (repairs) => services.log.append("warn", "pipeline", `Analyzer reply: ${repairs.length} outfit proposal problem(s) repaired instead of failing the analysis.`, repairs.map((r) => `${r.proposalKey || "inline proposal"} for ${r.candidateKey || "(no character)"}: ${r.action}, ${r.reason}`).join("; "))), formRuns, (proposals, rejected) => services.log.append("info", "pipeline", `Analyzer reply: ${proposals.length} new appearance form(s) proposed for a lasting body change; the analysis starts again with them.`, [...proposals.map((p) => `${p.candidateKey}: "${p.label}"${p.copyFrom ? ` (look of ${p.copyFrom.candidateKey})` : ""}${p.evidence ? `, ${p.evidence}` : ""}`), ...rejected.map((r) => `not used, ${r}`)].join("; "))),
       imageProviders: adapters,
       comfyUIReferences: references,
       getRetryCount: () => snapshot?.runtime.generationAutoRetryCount ?? 5,

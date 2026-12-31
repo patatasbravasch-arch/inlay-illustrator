@@ -19,6 +19,7 @@ import { OutfitIndexRegistry, withOutfitAwareness, type RunOutfitIndex } from ".
 import { FormWatchRegistry, withFormAwareness, type RunFormWatch } from "./form-awareness.js";
 import { directIllustrations } from "./novelai-composition.js";
 import { withArtDirection, type ArtDirection } from "./novelai-direction.js";
+import { withTwoHands } from "./two-hands.js";
 import { repairBatchItems } from "./outfit-visibility.js";
 
 export type { OrchestratorRunInputLike, OrchestratorRunResult } from "../../engine/index.js";
@@ -119,7 +120,7 @@ export function createEnginePort(services: BackendServices, options: EnginePortO
     const engine = (options.createEngine ?? createAssetMaidEngine)({
       analyzerClient: withFormAwareness(
         withOutfitAwareness(
-          withArtDirection(services.llm.analyzerClient({ purpose: "analyzer" }), artRuns),
+          withArtDirection(withTwoHands(services.llm.analyzerClient({ purpose: "analyzer" })), artRuns),
           outfitRuns,
           (n) => services.log.append("info", "pipeline", `Analyzer request: outfit parts of ${n} registered outfit(s) added.`),
           (repairs) =>

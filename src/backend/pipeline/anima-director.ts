@@ -4,6 +4,7 @@ import { ANIMA_DEFAULT_POSITIVE_PROMPT, type BeatType, type EffectiveCharxSettin
 import type { BackendServices } from "../services/types.js";
 import type { GenerateMessageRequest } from "./generate.js";
 import { layoutCanvas, type SceneLayout } from "../../shared/scene-layout.js";
+import { TWO_HANDS } from "./two-hands.js";
 import { layoutBrief, layoutCast, layoutContract, layoutGesture, plannedLayout } from "./layout-direction.js";
 
 // The same shot grammar and field order used in the Liquid Gold and rooftop studies.
@@ -180,7 +181,7 @@ export function createAnimaDirector(
           purpose: "anima-direction", responseMode: "json", settings: req.config.analysis,
           retries: Math.min(2, req.config.runtime.generationAutoRetryCount),
           messages: [
-            { role: "system", content: [contract, ...rules].join("\n\n") },
+            { role: "system", content: [contract, TWO_HANDS, ...rules].join("\n\n") },
             { role: "user", content: JSON.stringify({ recent, previous, shots }) },
           ],
         }, { signal: req.signal }));

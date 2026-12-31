@@ -103,6 +103,7 @@ import { createAnimaDirector } from "./anima-director.js";
 import { chatLimits, estimateChatInput } from "./chat-budget.js";
 import { placeInRewrittenReply } from "./rewritten-reply.js";
 import { chatArtContract, prepareChatArt, startChatArt, type ChatArt } from "./novelai-stream.js";
+import { TWO_HANDS_CHAT } from "./two-hands.js";
 
 type Rec = Record<string, unknown>;
 const rec = (v: unknown): Rec => (v && typeof v === "object" && !Array.isArray(v) ? (v as Rec) : {});
@@ -974,7 +975,8 @@ export function createChatAnalysisManager(deps: {
           },
         };
 
-        const contract = buildV5ChatAnalysisContract(v5Runtime, contractInput);
+        const built = buildV5ChatAnalysisContract(v5Runtime, contractInput);
+        const contract = { ...built, instructions: built.instructions + "\n\n" + TWO_HANDS_CHAT };
         const chatArt = engineProvider === "novelai"
           ? startChatArt(config, imageTarget, rec(userDirections).scenePresetId, primaryDoc?.characterPrompt.selectedArtistId)
           : undefined;
